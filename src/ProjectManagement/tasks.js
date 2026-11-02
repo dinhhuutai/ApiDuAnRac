@@ -6,15 +6,22 @@ const { sql, poolPromise } = require('../db');
 const F = require('../RequestManagement/files');
 const C = require('./common');
 const P = require('./rules');
+const A = require('./aiExtract');
 
 const router = express.Router();
 const { moduleUser, isAdmin, dt, d10, num, parseId, httpError, handleError, ok, loadProjectAccess, loadTaskAccess } = C;
 
-const TASK_COLS = `t.taskId, t.projectId, t.title, t.status, t.priority, t.assigneeId, t.assignerId,
+const TASK_COLS = `t.taskId, t.projectId, t.title, t.status, t.priority, t.assigneeId, t.assignerId, t.expectedOutput,
+  LEFT(t.description, 300) AS notePreview,
   ${d10('t.expectedDate', 'expectedDate')}, ${d10('t.dueDate', 'dueDate')},
   ${dt('t.createdAt', 'createdAt')}, ${dt('t.lastActivityAt', 'lastActivityAt')}, ${dt('t.acceptedAt', 'acceptedAt')},
   ${dt('t.submittedAt', 'submittedAt')}, ${dt('t.doneAt', 'doneAt')},
   t.eventCount, t.fileCount, ua.fullName AS assigneeName, ug.fullName AS assignerName`;
+// cột "Kết quả" của danh sách: lần nộp cuối / lý do huỷ
+const RESULT_COLS = `res.resultKind, res.resultBody, res.resultHasLinks`;
+const RESULT_APPLY = `OUTER APPLY (SELECT TOP 1 e.kind AS resultKind, LEFT(e.body, 300) AS resultBody,
+    CAST(CASE WHEN e.links IS NULL THEN 0 ELSE 1 END AS bit) AS resultHasLinks
+  FROM dbo.pj_TaskEvents e WHERE e.taskId = t.taskId AND e.kind IN (N'submit', N'cancel') ORDER BY e.eventId DESC) res`;
 const OPEN_SQL = `N'new', N'clarify', N'doing', N'submitted', N'revise'`;
 
 /** Việc chưa xong giữa 1 người giao và 1 người nhận trong dự án (giao tuần tự — rules.blockingTask) */
@@ -52,6 +59,7 @@ const STATUS_FILTER = {
   open: `t.status IN (N'new', N'clarify', N'doing', N'submitted', N'revise')`,
   done: `t.status = N'done'`,
   cancelled: `t.status = N'cancelled'`,
+  closed: `t.status IN (N'done', N'cancelled')`,
   all: '1 = 1',
 };
 const ORDER = `ORDER BY CASE t.status WHEN N'clarify' THEN 0 WHEN N'submitted' THEN 1 WHEN N'revise' THEN 2 WHEN N'new' THEN 3
@@ -74,7 +82,7 @@ router.get('/projects/:id/tasks', moduleUser, async (req, res) => {
     const assignee = P.canAssign(role) ? parseId(req.query.assigneeId) : uid;
     const status = STATUS_FILTER[req.query.status] ? req.query.status : 'all';
     const r = await pool.request().input('pid', sql.Int, pid).input('assignee', sql.Int, assignee).query(`
-      SELECT ${TASK_COLS} FROM dbo.pj_Tasks t ${TASK_JOINS}
+      SELECT ${TASK_COLS}, ${RESULT_COLS} FROM dbo.pj_Tasks t ${TASK_JOINS} ${RESULT_APPLY}
       WHERE t.projectId = @pid AND t.isDeleted = 0 AND (@assignee IS NULL OR t.assigneeId = @assignee) AND ${STATUS_FILTER[status]}
       ${ORDER}`);
     const now = today();
@@ -82,29 +90,63 @@ router.get('/projects/:id/tasks', moduleUser, async (req, res) => {
   } catch (err) { handleError(res, err, 'GET /projects/:id/tasks'); }
 });
 
-// Việc trên mọi dự án: mine = việc tôi được giao · waiting = chờ tôi trả lời / duyệt · assigned = việc tôi đã giao
+// Việc trên mọi dự án: all = mọi việc tôi quản lý (admin / người giao việc của dự án) · mine = việc tôi được giao ·
+// waiting = chờ tôi trả lời / duyệt · assigned = việc tôi đã giao. Kèm danh sách dự án (lọc + chọn dự án khi giao việc).
 router.get('/tasks', moduleUser, async (req, res) => {
   try {
     const uid = req.user.userID;
-    const scope = ['mine', 'waiting', 'assigned'].includes(req.query.scope) ? req.query.scope : 'mine';
+    const scope = ['all', 'mine', 'waiting', 'assigned'].includes(req.query.scope) ? req.query.scope : 'mine';
     const status = STATUS_FILTER[req.query.status] ? req.query.status : scope === 'waiting' ? 'all' : 'open';
+    const managed = `(@admin = 1 OR EXISTS (SELECT 1 FROM dbo.pj_Members m WHERE m.projectId = t.projectId AND m.userId = @uid AND m.role = N'assigner'))`;
     const where = {
+      all: `(${managed} OR t.assigneeId = @uid)`,
       mine: 't.assigneeId = @uid',
       // việc tôi giao, hoặc việc trong dự án tôi là người giao việc, đang chờ người giao xử lý
       waiting: `t.status IN (N'clarify', N'submitted') AND (t.assignerId = @uid OR EXISTS (SELECT 1 FROM dbo.pj_Members m
                  WHERE m.projectId = t.projectId AND m.userId = @uid AND m.role = N'assigner'))`,
       assigned: 't.assignerId = @uid',
     }[scope];
+    const admin = isAdmin(req);
     const pool = await poolPromise;
-    const r = await pool.request().input('uid', sql.Int, uid).query(`
-      SELECT TOP 300 ${TASK_COLS}, p.name AS projectName, p.color AS projectColor
+    const r = await pool.request().input('uid', sql.Int, uid).input('admin', sql.Bit, admin).input('pid', sql.Int, parseId(req.query.projectId)).query(`
+      SELECT TOP 300 ${TASK_COLS}, ${RESULT_COLS}, p.name AS projectName, p.color AS projectColor
       FROM dbo.pj_Tasks t ${TASK_JOINS}
       JOIN dbo.pj_Projects p ON p.projectId = t.projectId AND p.isDeleted = 0
-      WHERE t.isDeleted = 0 AND ${where} AND ${STATUS_FILTER[status]}
-      ${ORDER}`);
+      ${RESULT_APPLY}
+      WHERE t.isDeleted = 0 AND ${where} AND ${STATUS_FILTER[status]} AND (@pid IS NULL OR t.projectId = @pid)
+      ${ORDER};
+      SELECT pr.projectId, pr.name, pr.status, mm.role AS memberRole
+      FROM dbo.pj_Projects pr LEFT JOIN dbo.pj_Members mm ON mm.projectId = pr.projectId AND mm.userId = @uid
+      WHERE pr.isDeleted = 0 AND (@admin = 1 OR mm.userId IS NOT NULL)
+      ORDER BY pr.name;`);
     const now = today();
-    ok(req, res, { scope, rows: r.recordset.map((t) => rowOut(t, now)) });
+    ok(req, res, {
+      scope,
+      rows: r.recordsets[0].map((t) => rowOut(t, now)),
+      projects: r.recordsets[1].map((x) => ({
+        projectId: x.projectId, name: x.name, status: x.status,
+        canAssign: P.canAssign(P.projectRole({ isAdmin: admin, memberRole: x.memberRole })) && ['active', 'paused'].includes(x.status),
+      })),
+    });
   } catch (err) { handleError(res, err, 'GET /tasks'); }
+});
+
+/* ================================ AI TÁCH TRƯỜNG ================================ */
+
+// Dán đoạn văn giao việc → điền sẵn form. Không tạo việc — người giao xem lại rồi mới bấm giao.
+router.post('/projects/:id/ai/extract', moduleUser, async (req, res) => {
+  try {
+    const pid = parseId(req.params.id);
+    if (!pid) return res.status(400).json({ success: false, message: 'Mã dự án không hợp lệ' });
+    const uid = req.user.userID;
+    const pool = await poolPromise;
+    const { role } = await loadProjectAccess(pool, pid, uid, isAdmin(req));
+    if (!P.canAssign(role)) throw httpError(403, 'Chỉ người giao việc của dự án dùng được');
+    const r = await pool.request().input('pid', sql.Int, pid).query(`
+      SELECT m.userId AS id, u.fullName AS name FROM dbo.pj_Members m JOIN dbo.Users u ON u.userID = m.userId
+      WHERE m.projectId = @pid AND u.isDeleted = 0 AND ISNULL(u.isActive, 0) = 1`);
+    ok(req, res, await A.extractTask({ text: req.body?.text, members: r.recordset, userId: uid }));
+  } catch (err) { handleError(res, err, 'POST /projects/:id/ai/extract'); }
 });
 
 /* ================================ GIAO VIỆC ================================ */
@@ -131,6 +173,7 @@ router.post('/projects/:id/tasks', moduleUser, async (req, res) => {
     const r = await pool.request()
       .input('pid', sql.Int, pid).input('uid', sql.Int, uid).input('giver', sql.Int, uid).input('assignee', sql.Int, def.assigneeId)
       .input('title', sql.NVarChar(300), def.title).input('description', sql.NVarChar(sql.MAX), def.description)
+      .input('output', sql.NVarChar(2000), def.expectedOutput)
       .input('expected', sql.VarChar(10), def.expectedDate).input('priority', sql.NVarChar(10), def.priority)
       .input('files', sql.NVarChar(sql.MAX), JSON.stringify(files)).input('fileCount', sql.Int, files.length)
       .query(`
@@ -140,8 +183,8 @@ router.post('/projects/:id/tasks', moduleUser, async (req, res) => {
         BEGIN TRAN;
         ${BLOCK_GUARD('0')}
         DECLARE @tid INT;
-        INSERT INTO dbo.pj_Tasks (projectId, title, description, assignerId, assigneeId, priority, expectedDate, fileCount, eventCount)
-        VALUES (@pid, @title, @description, @uid, @assignee, @priority, CONVERT(date, @expected, 23), @fileCount, 1);
+        INSERT INTO dbo.pj_Tasks (projectId, title, description, expectedOutput, assignerId, assigneeId, priority, expectedDate, fileCount, eventCount)
+        VALUES (@pid, @title, @description, @output, @uid, @assignee, @priority, CONVERT(date, @expected, 23), @fileCount, 1);
         SET @tid = SCOPE_IDENTITY();
         INSERT INTO dbo.pj_TaskEvents (taskId, userId, kind) VALUES (@tid, @uid, N'assign');
         ${insertFiles('NULL')}
@@ -225,13 +268,14 @@ router.put('/tasks/:id', moduleUser, async (req, res) => {
     await pool.request()
       .input('tid', sql.Int, tid).input('uid', sql.Int, uid)
       .input('title', sql.NVarChar(300), def.title || task.title).input('description', sql.NVarChar(sql.MAX), def.description)
+      .input('output', sql.NVarChar(2000), def.expectedOutput)
       .input('expected', sql.VarChar(10), def.expectedDate).input('priority', sql.NVarChar(10), def.priority)
       .input('note', sql.NVarChar(4000), String(req.body?.note || '').trim().slice(0, 4000) || null)
       .input('files', sql.NVarChar(sql.MAX), JSON.stringify(files)).input('keep', sql.NVarChar(sql.MAX), JSON.stringify(keep))
       .query(`
         SET XACT_ABORT ON;
         BEGIN TRAN;
-        UPDATE dbo.pj_Tasks SET title = @title, description = @description, expectedDate = CONVERT(date, @expected, 23), priority = @priority,
+        UPDATE dbo.pj_Tasks SET title = @title, description = @description, expectedOutput = @output, expectedDate = CONVERT(date, @expected, 23), priority = @priority,
           updatedAt = SYSDATETIME(), lastActivityAt = SYSDATETIME(), eventCount = eventCount + 1
         WHERE taskId = @tid AND isDeleted = 0;
         DELETE FROM dbo.pj_Files WHERE taskId = @tid AND eventId IS NULL

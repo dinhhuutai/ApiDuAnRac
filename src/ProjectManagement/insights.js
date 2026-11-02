@@ -162,26 +162,20 @@ router.get('/people/:userId', moduleUser, async (req, res) => {
 
 /* ================================ DASHBOARD ================================ */
 
+// Báo cáo: tổng việc, còn mở, đã đóng, quá hạn, tỷ lệ đã đóng + việc nghẽn (dashboard.js report)
 router.get('/dashboard', moduleUser, async (req, res) => {
   try {
     const uid = req.user.userID;
     const admin = isAdmin(req);
-    const days = periodDays(req.query.days, 30);
     const pid = parseId(req.query.projectId);
     const pool = await poolPromise;
     const scope = `(@admin = 1 OR t.assigneeId = @uid OR ${VIEWER_ASSIGNER('t.projectId')})`;
     const r = await pool.request().input('uid', sql.Int, uid).input('admin', sql.Bit, admin).input('pid', sql.Int, pid).query(`
-      SELECT TOP 20000 ${TASK_COLS} ${TASK_FROM}
+      SELECT TOP 20000 ${TASK_COLS}, ${dt('w.waitSince', 'waitSince')}, cx.cancelReason ${TASK_FROM}
+      -- lần đổi trạng thái cuối (bình luận / sửa nội dung không tính là có tiến triển)
+      OUTER APPLY (SELECT MAX(e.createdAt) AS waitSince FROM dbo.pj_TaskEvents e WHERE e.taskId = t.taskId AND e.kind NOT IN (N'comment', N'edit')) w
+      OUTER APPLY (SELECT TOP 1 LEFT(e.body, 500) AS cancelReason FROM dbo.pj_TaskEvents e WHERE t.status = N'cancelled' AND e.taskId = t.taskId AND e.kind = N'cancel' ORDER BY e.eventId DESC) cx
       WHERE t.isDeleted = 0 AND ${scope} AND (@pid IS NULL OR t.projectId = @pid);
-
-      SELECT TOP 25 e.eventId, e.taskId, e.userId, eu.fullName, e.kind, LEFT(e.body, 160) AS body, ${dt('e.createdAt', 'createdAt')},
-             t.title AS taskTitle, t.projectId, p.name AS projectName, p.color AS projectColor
-      FROM dbo.pj_TaskEvents e
-      JOIN dbo.pj_Tasks t ON t.taskId = e.taskId AND t.isDeleted = 0
-      JOIN dbo.pj_Projects p ON p.projectId = t.projectId AND p.isDeleted = 0
-      LEFT JOIN dbo.Users eu ON eu.userID = e.userId
-      WHERE ${scope} AND (@pid IS NULL OR t.projectId = @pid)
-      ORDER BY e.eventId DESC;
 
       SELECT pr.projectId, pr.name, pr.color, pr.status FROM dbo.pj_Projects pr
       WHERE pr.isDeleted = 0 AND (@admin = 1 OR EXISTS (SELECT 1 FROM dbo.pj_Members m WHERE m.projectId = pr.projectId AND m.userId = @uid))
@@ -189,14 +183,12 @@ router.get('/dashboard', moduleUser, async (req, res) => {
 
       SELECT COUNT(*) AS n FROM dbo.pj_Members m JOIN dbo.pj_Projects pr ON pr.projectId = m.projectId AND pr.isDeleted = 0
       WHERE m.userId = @uid AND m.role = N'assigner';`);
-    const assignerOf = r.recordsets[3][0]?.n || 0;
-    const sum = D.summarize(r.recordsets[0], { days });
+    const assignerOf = r.recordsets[2][0]?.n || 0;
     ok(req, res, {
-      ...sum,
+      ...D.report(r.recordsets[0]),
       scope: admin ? 'company' : assignerOf ? 'assigner' : 'mine',
       projectId: pid,
-      projects: r.recordsets[2],
-      activity: r.recordsets[1].map((e) => ({ ...e, eventId: num(e.eventId) })),
+      projects: r.recordsets[1],
     });
   } catch (err) { handleError(res, err, 'GET /dashboard'); }
 });

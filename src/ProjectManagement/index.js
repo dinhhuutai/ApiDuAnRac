@@ -5,6 +5,7 @@
 //   /api/pj/files/upload                       tải tệp lên server bk (dùng chung đường lưu tệp của module 18; xem tệp qua /api/rq/f)
 //   /api/pj/directory · /projects*             → projects.js (tạo/sửa/xoá dự án: admin module 3)
 //   /api/pj/projects/:id/tasks · /tasks*       → tasks.js (giao tuần tự: còn việc chưa xong → chưa giao tiếp được)
+//   /api/pj/projects/:id/ai/extract            → tasks.js + aiExtract.js (dán đoạn văn → tách trường form giao việc; cần ANTHROPIC_API_KEY)
 //   /api/pj/projects/:id/{posts,messages,files} · /posts/:id · /messages/:id → collab.js (thông tin chung, trò chuyện, tệp)
 //   /api/pj/people[/:userId] · /dashboard     → insights.js (nhân sự + sơ đồ công việc từng người, dashboard)
 // Dữ liệu cũ của "Quản lý công việc" (bảng cv_*) giữ nguyên trong DB; code cũ đã xoá 2026-11-02.
@@ -14,6 +15,7 @@ const { sql, poolPromise } = require('../db');
 const F = require('../RequestManagement/files');
 const C = require('./common');
 const P = require('./rules');
+const A = require('./aiExtract');
 
 const router = express.Router();
 const { moduleUser, isAdmin, dt, num, handleError, ok } = C;
@@ -55,6 +57,7 @@ router.get('/me/bootstrap', moduleUser, async (req, res) => {
       me: { userId: req.user.userID, fullName: req.user.fullName, isAdmin: isAdmin(req) },
       counts: await pulse(pool, req.user.userID),
       files: F.clientConfig(),
+      ai: A.enabled(),
       today: P.today(),
     });
   } catch (err) { handleError(res, err, 'GET /me/bootstrap'); }

@@ -24,8 +24,11 @@ function parseId(v) {
 const httpError = (status, message) => Object.assign(new Error(message), { status });
 
 function handleError(res, err, where) {
-  if (err instanceof P.ValidationError || [400, 403, 404, 409].includes(err?.status)) {
+  if (err instanceof P.ValidationError || [400, 403, 404, 409, 422, 429, 503].includes(err?.status)) {
     return res.status(err.status || 400).json({ success: false, message: err.message });
+  }
+  if (err?.number === 207 && /expectedOutput/.test(err.message || '')) {
+    return res.status(503).json({ success: false, message: 'Chưa thêm cột mới của Quản lý dự án — cần chạy sql/14_project_task_output.sql' });
   }
   if (err?.number >= 50000 && err?.number < 51000) {
     return res.status(409).json({ success: false, code: err.number, message: err.message });
@@ -109,7 +112,8 @@ async function notify(n) {
   pushToUsers(list, {
     title, body: body || '', tag: n.taskId ? `pj-${n.taskId}` : `pj-${n.kind}`,
     // đường dẫn trang (frontend config.routes: project, projectView = /project/p/:id, projectTask = /project/task/:id)
-    url: n.taskId ? `/project/task/${n.taskId}` : n.projectId ? `/project/p/${n.projectId}` : '/project',
+    // tin trao đổi trong việc → mở sẵn khung chat
+    url: n.taskId ? `/project/task/${n.taskId}${['comment', 'mention'].includes(n.kind) ? '?chat=1' : ''}` : n.projectId ? `/project/p/${n.projectId}` : '/project',
   });
 }
 

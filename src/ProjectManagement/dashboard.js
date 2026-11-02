@@ -119,4 +119,61 @@ function summarize(tasks, opt = {}) {
   };
 }
 
-module.exports = { summarize, onTime, weekStart };
+/* ------------------------------ Báo cáo (góp ý 2026-11-02) ------------------------------ */
+
+const BOTTLENECK_HOURS = 24;
+
+/**
+ * Tổng việc · Còn mở · Đã đóng (hoàn thành + huỷ, huỷ nêu lý do) · Quá hạn · Tỷ lệ đã đóng + danh sách việc nghẽn.
+ *
+ * Việc nghẽn = việc còn mở mà quá hạn, hoặc đang chờ 1 người xử lý (xác nhận, trả lời, duyệt, làm lại) từ
+ * BOTTLENECK_HOURS giờ trở lên. Việc đang làm chưa tới hạn không tính — người nhận đang làm bình thường.
+ * Thời gian chờ tính từ lần đổi trạng thái cuối (t.waitSince; bình luận không tính là có tiến triển).
+ *
+ * @param tasks như summarize, thêm waitSince 'YYYY-MM-DDTHH:mm:ss' và cancelReason
+ * @param opt   { today?, now?: 'YYYY-MM-DDTHH:mm:ss' giờ VN, hours? }
+ */
+function report(tasks, opt = {}) {
+  const nowDt = DateTime.now().setZone(ZONE);
+  const today = opt.today || P.today();
+  const now = opt.now || nowDt.toFormat("yyyy-MM-dd'T'HH:mm:ss");
+  const minMs = (opt.hours ?? BOTTLENECK_HOURS) * 3600e3;
+  const list = (tasks || []).filter((t) => t && t.status);
+  const open = list.filter((t) => P.OPEN.includes(t.status));
+  const done = list.filter((t) => t.status === 'done').length;
+  const cancelled = list.filter((t) => t.status === 'cancelled');
+  const closed = done + cancelled.length;
+  const waitMs = (t) => {
+    const since = t.waitSince || t.lastActivityAt || t.createdAt;
+    return since ? Math.max(0, Date.parse(`${now}Z`) - Date.parse(`${since}Z`)) : 0;
+  };
+  const bottlenecks = open
+    .map((t) => ({ t, ms: waitMs(t), overdue: P.isOverdue(t, today) }))
+    .filter((x) => x.overdue || (x.t.status !== 'doing' && x.ms >= minMs))
+    .sort((a, b) => b.ms - a.ms)
+    .slice(0, 100)
+    .map(({ t, ms, overdue }) => ({
+      taskId: t.taskId, title: t.title, status: t.status, overdue, dueDate: t.dueDate, waitMs: ms, waitSince: t.waitSince || null,
+      assigneeId: t.assigneeId, assigneeName: t.assigneeName, assignerName: t.assignerName, projectId: t.projectId, projectName: t.projectName,
+    }));
+  return {
+    today,
+    bottleneckHours: opt.hours ?? BOTTLENECK_HOURS,
+    kpi: {
+      total: list.length,
+      open: open.length,
+      closed,
+      done,
+      cancelled: cancelled.length,
+      overdue: open.filter((t) => P.isOverdue(t, today)).length,
+      closedRate: list.length ? Math.round((closed / list.length) * 100) : null,
+    },
+    bottlenecks,
+    cancelledList: cancelled
+      .sort((a, b) => String(b.lastActivityAt || '').localeCompare(String(a.lastActivityAt || '')))
+      .slice(0, 50)
+      .map((t) => ({ taskId: t.taskId, title: t.title, reason: t.cancelReason || null, assigneeName: t.assigneeName, projectName: t.projectName })),
+  };
+}
+
+module.exports = { summarize, report, onTime, weekStart };

@@ -103,6 +103,7 @@ function normalizeTask(b, { partial = false } = {}) {
   const out = {};
   if (title) out.title = title;
   if (!partial || b?.description !== undefined) out.description = str(b?.description, 20000) || null;
+  if (!partial || b?.expectedOutput !== undefined) out.expectedOutput = str(b?.expectedOutput, 2000) || null;
   if (!partial || b?.expectedDate !== undefined) {
     const d = dateOrNull(b?.expectedDate, 'Hạn hoàn thành');
     if (!d) throw new ValidationError('Chọn hạn hoàn thành mong muốn cho công việc');
@@ -206,6 +207,7 @@ function applyAction(task, action, input = {}) {
       r.status = 'revise';
       break;
     case 'cancel':
+      if (!body) throw new ValidationError('Ghi lý do huỷ công việc');
       r.status = 'cancelled';
       break;
     case 'reopen':
