@@ -7,7 +7,7 @@
 // Id khớp bảng dbo.Modules và dashboardDuanRac/src/contants/modules.js.
 const DEFAULT_DISABLED = [
   2,  // canmuc — Quản lý cân mực
-  3,  // qlcongviec — Quản lý công việc (kèm cron tạo task lặp 00:05)
+  // 3 (qlcongviec) BẬT lại 2026-11-01 — làm lại thành "Quản lý dự án" (src/ProjectManagement, sql/13)
   8,  // sanxuat — Quản lý sản xuất
   10, // xephoivai — Xe phơi vải
   11, // bmi — Sức khoẻ với AI

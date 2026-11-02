@@ -38,8 +38,8 @@ webpush.setVapidDetails(
 const { isModuleEnabled, sqlExcludeDisabled, DISABLED_MODULE_IDS } = require('./config/modules');
 console.log('[modules] Đã tắt module:', DISABLED_MODULE_IDS.join(', ') || '(không)');
 
-//Tạo task lặp hằng ngày (module 3 — Quản lý công việc)
-if (isModuleEnabled(3)) require('./TaskManagement/cron/repeatDailyCron');
+// Module 3 làm lại thành "Quản lý dự án" (2026-11-01, src/ProjectManagement, bảng pj_*). Code "Quản lý công việc" cũ
+// (src/TaskManagement — route /api/task-management + cron tạo task lặp) đã xoá 2026-11-02 (còn trong lịch sử git); bảng cv_* giữ nguyên.
 
 
 const uploadClassification = require('./middleware/uploadClassification');
@@ -115,7 +115,7 @@ apiPayrollCalculation(app);
 // Module có thể tắt — chỉ require khi bật để không nạp code/kết nối thừa (src/config/modules.js)
 if (isModuleEnabled(2)) require('./InkWeighing/api').apiInkWeighing(app);          // Cân mực
 if (isModuleEnabled(10)) require('./DryingCart/api').apiDryingCart(app);           // Xe phơi vải
-if (isModuleEnabled(3)) app.use('/api/task-management', require('./TaskManagement/api')); // Công việc
+if (isModuleEnabled(3)) app.use('/api/pj', require('./ProjectManagement')); // Module 3 — Quản lý dự án (bảng pj_*, sql/13)
 if ([13, 14, 15].some(isModuleEnabled)) app.use('/api/quality-inspection', require('./QualityInspection/api')); // OQC/KCS/Gom hàng
 if (isModuleEnabled(16)) app.use('/api/mes', require('./MES/api'));               // MES
 if (isModuleEnabled(17)) app.use('/api/capmoney', require('./CapMoney/api'));     // Chi tiêu
