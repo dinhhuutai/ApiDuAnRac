@@ -184,12 +184,38 @@ const STATUS_RULES = [
 const statusOf = (s) => STATUS_RULES.find(([re]) => re.test(fold(s)))?.[1] || null;
 
 /**
+ * Bảng chi tiết kiểu "xuống dòng" (tệp xuất "Báo cáo cá nhân", 2026-11-14):
+ *   "01 \r\nTT - 1 \r\nNội dung mua - Mực \r\nSL - 2 \r\n \r\n02 \r\nTT - …"
+ * → kiểu 1 dòng của tệp "Trường tuỳ chỉnh": "01  TT - 1  Nội dung mua - Mực  SL - 2     02  TT - …".
+ * Không phải dạng đó → trả nguyên (đổi \r\n thành \n).
+ */
+function inlineTableText(v) {
+  const s = String(v ?? '').replace(/\r\n?/g, '\n');
+  const lines = s.split('\n').map((x) => x.trim());
+  if (!/^\d{1,3}$/.test(lines[0] || '') || !/^\S[^\n]{0,60}? -(?: |$)/.test(lines[1] || '')) return s.trim();
+  const rows = [];
+  let cur = null;
+  for (const l of lines) {
+    if (!l) continue;
+    if (/^\d{1,3}$/.test(l)) { cur = [l]; rows.push(cur); continue; }
+    if (cur) cur.push(l);
+  }
+  return rows.map((r) => r.join('  ')).join('     ');
+}
+
+/**
  * Dòng Excel (mảng chữ theo tiêu đề) → đề xuất Base đã tách sẵn.
+ * Trường của mẫu Base: gộp trong cột "Trường tuỳ chỉnh" ("Nhãn: giá trị | …") HOẶC mỗi trường 1 cột riêng sau các
+ * cột cố định (tệp "Báo cáo cá nhân") — cột nào không thuộc HEADERS thì coi là 1 trường, nhãn = tiêu đề cột.
  * @returns { rows: [...], missing: [tên cột bắt buộc thiếu], errors: [{ line, code, reason }] }
  */
 function readRows(header, rawRows) {
   const { idx, missing } = mapHeader(header);
   if (missing.length) return { rows: [], missing, errors: [] };
+  const known = new Set(Object.values(idx));
+  const extraCols = (Array.isArray(header) ? header : [])
+    .map((h, i) => ({ i, label: decodeEntities(h).trim() }))
+    .filter((c) => c.label && !known.has(c.i));
   const cell = (r, k) => (idx[k] === undefined ? '' : decodeEntities(r?.[idx[k]] ?? '').trim());
   const rows = [];
   const errors = [];
@@ -211,7 +237,11 @@ function readRows(header, rawRows) {
       if (EDITED_RE.test(o.text)) { if (o.user === creator) editCount += 1; continue; }
       comments.push(o);
     }
-    const custom = splitCustom(r?.[idx.custom]);
+    const custom = idx.custom === undefined ? [] : splitCustom(r?.[idx.custom]);
+    for (const c of extraCols) {
+      const value = inlineTableText(decodeEntities(r?.[c.i] ?? ''));
+      if (value) custom.push({ label: c.label, value });
+    }
     const content = cell(r, 'content');
     if (content) custom.unshift({ label: 'Nội dung', value: content });
     rows.push({
