@@ -10,6 +10,7 @@
 //   /api/rq/admin/import/* (admin) nhập đề xuất cũ từ Base Request (sql/12)            → imports.js
 //   /api/rq/admin/*  (admin module 18)                                                  → admin.js
 //   /api/rq/reports* (xem: người được chia sẻ + admin · thiết kế: admin)                → reports.js
+//   /api/rq/drafts*  đề xuất lưu tạm của tôi (sql/18)                                   → drafts.js
 const express = require('express');
 const { requireAuth } = require('../middleware/auth');
 const F = require('./files');
@@ -32,6 +33,7 @@ router.use('/chat', require('./chat'));
 router.use('/admin/import', require('./imports')); // trước '/admin' — có bộ đọc JSON riêng (tệp Base ~1 MB)
 router.use('/admin', require('./admin'));
 router.use('/reports', require('./reports'));
+router.use('/drafts', require('./drafts'));
 router.use('/', require('./requests'));
 
 module.exports = router;

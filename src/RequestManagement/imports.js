@@ -54,7 +54,9 @@ async function loadEnv(pool, input) {
     FROM dbo.Users u;
     SELECT typeId, groupId, name, fields, flow, isActive FROM dbo.rq_Types WHERE isDeleted = 0 ORDER BY isActive DESC, name;
     SELECT groupId, name FROM dbo.rq_Groups WHERE isActive = 1 ORDER BY sortOrder, name;
+    -- "đã nhập" = còn đề xuất chưa bị xoá; đề xuất nhập rồi mà đã xoá → nhập lại được (INSERT_SQL thay dấu cũ)
     SELECT x.externalId FROM dbo.rq_ImportRefs x
+    JOIN dbo.rq_Requests rr ON rr.requestId = x.requestId AND rr.isDeleted = 0
     WHERE x.source = N'base' AND x.externalId IN (SELECT CAST([value] AS NVARCHAR(50)) FROM OPENJSON(@codes));
     SELECT TOP 1 mapping FROM dbo.rq_ImportBatches WHERE source = N'base' AND status <> N'undone' ORDER BY batchId DESC;`);
   const [users, types, groups, refs, last] = r.recordsets;
@@ -123,9 +125,15 @@ router.post('/base/batches', async (req, res) => {
 
 // 1 lô ≤ MAX_CHUNK đề xuất = 1 transaction. MERGE … OUTPUT để biết requestId của từng dòng nguồn.
 // Đề xuất đã có trong rq_ImportRefs (nhập trước / 2 người bấm cùng lúc) bị bỏ qua nhờ UPDLOCK, HOLDLOCK.
+// Dấu "đã nhập" trỏ tới đề xuất ĐÃ XOÁ (xoá trong app / sql xoá mềm) → bỏ dấu đó trước để nhập lại (2026-11-18:
+// người dùng xoá 3 đề xuất nhập sai người tạo rồi nhập lại từ tệp đúng).
 const INSERT_SQL = `
   SET XACT_ABORT ON;
   BEGIN TRAN;
+  DELETE x FROM dbo.rq_ImportRefs x
+  JOIN dbo.rq_Requests rr ON rr.requestId = x.requestId
+  WHERE x.source = N'base' AND rr.isDeleted = 1
+    AND x.externalId IN (SELECT j.externalId FROM OPENJSON(@reqs) WITH (externalId NVARCHAR(50) '$.externalId') j);
   DECLARE @src TABLE (idx INT PRIMARY KEY, externalId NVARCHAR(50) NOT NULL, externalCode NVARCHAR(50) NULL, g INT,
     typeId INT, typeName NVARCHAR(200), groupId INT, title NVARCHAR(300), requesterId INT, requesterName NVARCHAR(200),
     msnv NVARCHAR(50), departmentId INT, departmentName NVARCHAR(150), teamId INT, teamName NVARCHAR(150), jobTitleName NVARCHAR(150),

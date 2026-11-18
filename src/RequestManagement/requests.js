@@ -47,8 +47,13 @@ router.get('/directory', moduleUser, async (req, res) => {
 /* ================================ CON SỐ / KHỞI ĐỘNG ================================ */
 
 async function pulse(pool, uid) {
+  // bản lưu tạm (sql/18): chưa có bảng thì bỏ qua — câu SELECT trong IF chỉ biên dịch khi bảng đã có
   const r = await pool.request().input('uid', sql.Int, uid).query(`
-    SELECT
+    DECLARE @drafts INT = 0, @draftsDue INT = 0;
+    IF OBJECT_ID(N'dbo.rq_Drafts', N'U') IS NOT NULL
+      SELECT @drafts = COUNT(*), @draftsDue = ISNULL(SUM(CASE WHEN sendDate <= CAST(SYSDATETIME() AS date) THEN 1 ELSE 0 END), 0)
+      FROM dbo.rq_Drafts WHERE userId = @uid;
+    SELECT @drafts AS drafts, @draftsDue AS draftsDue,
       (SELECT COUNT(*) FROM dbo.rq_RequestApprovers a
          JOIN dbo.rq_Requests r ON r.requestId = a.requestId
         WHERE a.userId = @uid AND a.status = N'pending' AND r.status = N'pending' AND r.isDeleted = 0) AS inbox,
@@ -67,6 +72,8 @@ async function pulse(pool, uid) {
     unreadNotifications: p.unreadNotifications || 0,
     lastNotificationId: num(p.lastNotificationId) || 0,
     unreadChat: p.unreadChat || 0,
+    drafts: p.drafts || 0,         // số bản lưu tạm
+    draftsDue: p.draftsDue || 0,   // … đã tới ngày định gửi
   };
 }
 
@@ -434,9 +441,11 @@ router.post('/requests', moduleUser, async (req, res) => {
     const followerRows = followers.map((id) => ({ id, fixed: fixedSet.has(id) }));
     const status = steps.length ? 'pending' : 'approved';
     const note = skipped.length ? `Bỏ qua bước: ${skipped.join(', ')} (người gửi là người duyệt)` : null;
+    const draftId = parseId(b.draftId); // gửi từ bản lưu tạm (drafts.js) → xoá bản đó cùng lúc
 
     const r = await pool.request()
       .input('uid', sql.Int, uid)
+      .input('draftId', sql.Int, draftId)
       .input('typeId', sql.Int, t.typeId)
       .input('typeName', sql.NVarChar(200), t.name)
       .input('groupId', sql.Int, t.groupId)
@@ -489,6 +498,8 @@ router.post('/requests', moduleUser, async (req, res) => {
         IF @status = N'approved'
           INSERT INTO dbo.rq_Activities (requestId, userId, action, note)
           VALUES (@rid, NULL, N'approve', N'Tự duyệt: không còn bước nào cần người khác duyệt');
+        IF @draftId IS NOT NULL AND OBJECT_ID(N'dbo.rq_Drafts', N'U') IS NOT NULL
+          DELETE FROM dbo.rq_Drafts WHERE draftId = @draftId AND userId = @uid;
         COMMIT;
         SELECT @rid AS requestId;`);
 
