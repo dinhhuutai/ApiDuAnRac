@@ -526,6 +526,8 @@ function buildValues(fields, input, fileCountByField = {}) {
 /**
  * Giải quy trình duyệt ra danh sách người duyệt theo bước.
  * - Bỏ người gửi khỏi danh sách duyệt; bước chỉ có chính người gửi → tự bỏ qua (ghi chú lại).
+ *   TRỪ bước "người gửi tự chọn" (requester_pick): người gửi tự chọn chính mình → GIỮ, người gửi tự bấm Duyệt
+ *   (2026-11-19: trưởng phòng gửi đề xuất, chọn chính mình duyệt bước Trưởng phòng).
  * - Bước không tìm được ai → lỗi có thông báo cho người gửi.
  * - "Tổ trưởng" mà tổ chưa có tổ trưởng → lấy trưởng phòng.
  * @param flow     các bước (đã chuẩn hoá)
@@ -555,7 +557,7 @@ function resolveFlow(flow, ctx) {
     }
     let users = [...new Set(candidates)].filter((id) => ctx.activeIds.has(id));
     const hadRequester = users.includes(ctx.requesterId);
-    users = users.filter((id) => id !== ctx.requesterId);
+    if (s.approverType !== 'requester_pick') users = users.filter((id) => id !== ctx.requesterId);
     if (!users.length) {
       if (hadRequester) { skipped.push(s.name); continue; }
       throw new ValidationError(`Bước "${s.name}" (bước ${i + 1}) chưa có người duyệt — liên hệ quản trị viên cấu hình`);
