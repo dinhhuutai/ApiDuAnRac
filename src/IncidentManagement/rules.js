@@ -229,12 +229,14 @@ function normalizeTicket(b, a, { fullName = '' } = {}) {
     reporterName: str(fullName, 150) || null,
     reporterContact: str(b?.reporterContact, 150) || null,
     reportedAt: now(),
-    teamId: idOrNull(b?.teamId), // người báo thường: route bỏ qua, lấy theo thiết bị / loại
+    // nhóm xử lý: người báo TỰ CHỌN hoặc để trống ("không rõ" → trưởng các nhóm nhận thông báo, ai đúng việc thì nhận / chuyển nhóm).
+    // KHÔNG tự gắn theo loại / thiết bị (người dùng 2026-11-28: gắn tự động chưa chắc đúng) — nhóm của loại / thiết bị chỉ là gợi ý ở form.
+    teamId: idOrNull(b?.teamId),
     assigneeId: null,
     status: 'new',
     resolution: null,
   };
-  if (!a.isHandler) { out.teamId = null; return out; }
+  if (!a.isHandler) return out;
 
   out.priority = PRIORITIES.includes(b?.priority) ? b.priority : out.priority;
   out.source = SOURCES.includes(b?.source) ? b.source : 'web';
@@ -309,7 +311,7 @@ function normalizeEdit(b, { allowEmpty = false } = {}) {
 /* ============================ CÀI ĐẶT ============================ */
 
 const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-const ICONS = ['monitor', 'wifi', 'app', 'printer', 'cog', 'zap', 'droplets', 'wind', 'building', 'shield', 'truck', 'flame', 'wrench', 'help'];
+const ICONS = ['monitor', 'wifi', 'app', 'printer', 'cog', 'zap', 'droplets', 'wind', 'building', 'shield', 'truck', 'flame', 'wrench', 'sparkles', 'help'];
 
 function normalizeTeam(b) {
   const name = str(b?.name, 100);
@@ -364,6 +366,83 @@ function normalizeAsset(b) {
   };
 }
 
+/* ============================ BẢN ĐỒ ============================ */
+// Lưới ô như Excel: cols × rows (5…300). data = { cells: [[y, x, len, paint]], shapes: [{ id, kind, x, y, w, h, text, color, assetId }] }
+// cells = các đoạn ô liền nhau cùng loại trên 1 dòng (nén). Frontend: pagesIncident/shared/mapModel.js (cùng danh sách PAINTS).
+const PAINTS = ['wall', 'door', 'window', 'aisle', 'pillar', 'stairs', 'exit'];
+const SHAPE_KINDS = ['zone', 'label', 'asset'];
+const MAX_RUNS = 60000;
+const MAX_SHAPES = 3000;
+const MAX_MAP_JSON = 2000000;
+
+const intIn = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
+
+/** Thân lưu bản đồ → { name, description, cols, rows, sortOrder, data (chuỗi JSON), assetIds } */
+function normalizeMap(b) {
+  const name = str(b?.name, 100);
+  if (!name) throw new ValidationError('Nhập tên bản đồ');
+  const cols = Number(b?.cols);
+  const rows = Number(b?.rows);
+  if (!intIn(cols, 5, 300) || !intIn(rows, 5, 300)) throw new ValidationError('Kích thước bản đồ: 5–300 cột, 5–300 dòng');
+  const inCells = Array.isArray(b?.data?.cells) ? b.data.cells : [];
+  const inShapes = Array.isArray(b?.data?.shapes) ? b.data.shapes : [];
+  if (inCells.length > MAX_RUNS) throw new ValidationError('Bản đồ quá nhiều ô tô màu');
+  if (inShapes.length > MAX_SHAPES) throw new ValidationError(`Tối đa ${MAX_SHAPES} khu vực / chữ / thiết bị mỗi bản đồ`);
+  const cells = [];
+  for (const r of inCells) {
+    if (!Array.isArray(r) || r.length !== 4) continue;
+    const [y, x, len, paint] = r;
+    if (!intIn(y, 0, rows - 1) || !intIn(x, 0, cols - 1) || !intIn(len, 1, cols - x) || !PAINTS.includes(paint)) continue; // ngoài khung → bỏ
+    cells.push([y, x, len, paint]);
+  }
+  const shapes = [];
+  const ids = new Set();
+  const assetIds = new Set();
+  for (const s of inShapes) {
+    if (!s || !SHAPE_KINDS.includes(s.kind)) continue;
+    const { x, y, w, h } = s;
+    if (!intIn(x, 0, cols - 1) || !intIn(y, 0, rows - 1) || !intIn(w, 1, cols - x) || !intIn(h, 1, rows - y)) continue;
+    let id = str(s.id, 20).replace(/[^A-Za-z0-9_-]/g, '');
+    if (!id || ids.has(id)) id = `s${shapes.length}_${Math.random().toString(36).slice(2, 7)}`;
+    ids.add(id);
+    const out = { id, kind: s.kind, x, y, w, h };
+    if (s.kind === 'asset') {
+      const assetId = idOrNull(s.assetId);
+      if (!assetId || assetIds.has(assetId)) continue; // 1 thiết bị chỉ đặt 1 chỗ trên 1 bản đồ
+      assetIds.add(assetId);
+      out.assetId = assetId;
+    } else {
+      out.text = str(s.text, 120);
+      if (COLOR_RE.test(s.color || '')) out.color = s.color;
+    }
+    shapes.push(out);
+  }
+  const data = JSON.stringify({ cells, shapes });
+  if (data.length > MAX_MAP_JSON) throw new ValidationError('Bản đồ quá lớn — chia thành nhiều bản đồ (theo tầng / khu)');
+  return {
+    name,
+    description: str(b?.description, 500) || null,
+    cols,
+    rows,
+    sortOrder: Number.isInteger(b?.sortOrder) ? b.sortOrder : 0,
+    data,
+    assetIds: [...assetIds],
+  };
+}
+
+/**
+ * Màu 1 thiết bị trên bản đồ: red = còn sự cố chưa xong (mới / đang xử lý / tạm dừng) · amber = đã xử lý, chờ người báo xác nhận
+ * · green = không có sự cố · gray = ngừng sử dụng / không còn trong danh mục.
+ * @param asset   { isActive } | undefined
+ * @param tickets sự cố của thiết bị chưa hoàn tất [{ status }]
+ */
+function assetTone(asset, tickets = []) {
+  if (!asset) return 'gray';
+  if (tickets.some((t) => OPEN.includes(t.status))) return 'red';
+  if (tickets.some((t) => t.status === 'resolved')) return 'amber';
+  return asset.isActive ? 'green' : 'gray';
+}
+
 /* ============================ THÔNG BÁO ============================ */
 
 const ACTION_TEXT = {
@@ -410,4 +489,5 @@ module.exports = {
   now, today, ids, idOrNull, parseLocal, dueAt, isOverdue, onTime, summarize,
   actorOf, canView, canHandle, isReporter, allowedActions, applyAction,
   normalizeTicket, normalizeEdit, normalizeTeam, normalizeCategory, normalizeAsset, notifyTargets,
+  PAINTS, normalizeMap, assetTone,
 };

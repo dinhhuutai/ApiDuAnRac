@@ -66,13 +66,20 @@ router.get('/assets/:id', moduleUser, async (req, res) => {
              ua.fullName AS assigneeName, COALESCE(ur.fullName, t.reporterName) AS reporterName
       FROM dbo.sc_Tickets t LEFT JOIN dbo.Users ua ON ua.userID = t.assigneeId LEFT JOIN dbo.Users ur ON ur.userID = t.reporterId
       WHERE t.assetId = @id AND t.isDeleted = 0 AND (@handler = 1 OR t.reporterId = @uid OR t.createdBy = @uid OR t.assigneeId = @uid)
-      ORDER BY t.reportedAt DESC;`);
+      ORDER BY t.reportedAt DESC;
+      -- bản đồ có đặt thiết bị này (chưa chạy sql/21 thì bỏ qua)
+      IF OBJECT_ID(N'dbo.sc_Maps', N'U') IS NOT NULL
+        EXEC sp_executesql N'SELECT m.mapId, m.name FROM dbo.sc_Maps m
+          WHERE m.isDeleted = 0 AND EXISTS (SELECT 1 FROM OPENJSON(m.data, ''$.shapes'') WITH (assetId INT ''$.assetId'') s WHERE s.assetId = @id)
+          ORDER BY m.sortOrder, m.name', N'@id INT', @id = @id;
+      ELSE SELECT TOP 0 CAST(NULL AS INT) AS mapId, CAST(NULL AS NVARCHAR(100)) AS name;`);
     const asset = r.recordsets[0][0];
     if (!asset) throw httpError(404, 'Không tìm thấy thiết bị');
     const at = P.now();
     ok(req, res, {
       ...asset,
       tickets: r.recordsets[1].map((t) => ({ ...t, code: C.code(t.ticketId), overdue: P.isOverdue(t, at), onTime: P.onTime(t) })),
+      maps: r.recordsets[2] || [],
       canEdit: a.isHandler,
     });
   } catch (err) { handleError(res, err, 'GET /assets/:id'); }

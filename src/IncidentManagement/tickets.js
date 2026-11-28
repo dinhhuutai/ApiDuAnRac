@@ -44,7 +44,8 @@ const ORDER = `ORDER BY CASE WHEN t.status IN (${OPEN_SQL}) THEN 0 WHEN t.status
 function scopeSql(view, a) {
   if (!a.isHandler) return '(t.reporterId = @uid OR t.createdBy = @uid OR t.assigneeId = @uid)';
   switch (view) {
-    case 'team': return `(t.teamId IN ${MY_TEAMS} OR t.assigneeId = @uid)`;
+    // "Nhóm của tôi" gồm cả sự cố chưa có nhóm (người báo để trống) — để không sự cố nào bị bỏ rơi
+    case 'team': return `(t.teamId IN ${MY_TEAMS} OR t.teamId IS NULL OR t.assigneeId = @uid)`;
     case 'mine': return 't.assigneeId = @uid';
     case 'reported': return '(t.reporterId = @uid OR t.createdBy = @uid)';
     default: return '1 = 1';
@@ -64,7 +65,8 @@ router.get('/tickets', moduleUser, async (req, res) => {
     const pool = await poolPromise;
     const a = await loadActor(pool, req);
     const q = req.query;
-    const view = a.isHandler ? (VIEWS.includes(q.view) ? q.view : a.teamIds.length ? 'team' : 'all') : 'reported';
+    // mặc định: admin xem tất cả; người xử lý xem nhóm mình (+ sự cố chưa có nhóm)
+    const view = a.isHandler ? (VIEWS.includes(q.view) ? q.view : !a.isAdmin && a.teamIds.length ? 'team' : 'all') : 'reported';
     const status = STATUS_SQL[q.status] ? q.status : 'open';
     const size = Math.min(2000, Math.max(1, parseInt(q.size, 10) || 30)); // xuất Excel: tối đa 2000
     const page = Math.max(1, parseInt(q.page, 10) || 1);
@@ -209,10 +211,8 @@ router.post('/tickets', moduleUser, async (req, res) => {
           THROW 50212, N'Không tìm thấy người báo', 1;
         IF @assignee IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dbo.Users WHERE userID = @assignee AND isDeleted = 0 AND ISNULL(isActive, 0) = 1)
           THROW 50213, N'Người xử lý không còn làm việc', 1;
-        -- nhóm xử lý: người xử lý chọn > nhóm của thiết bị > nhóm mặc định của loại sự cố
+        -- nhóm xử lý: đúng nhóm người báo chọn (đang hoạt động); để trống = chưa có nhóm — KHÔNG tự gắn theo loại / thiết bị
         DECLARE @team INT = (SELECT teamId FROM dbo.sc_Teams WHERE teamId = @teamIn AND isActive = 1);
-        IF @team IS NULL SELECT @team = s.teamId FROM dbo.sc_Assets x JOIN dbo.sc_Teams s ON s.teamId = x.teamId AND s.isActive = 1 WHERE x.assetId = @asset;
-        IF @team IS NULL SELECT @team = s.teamId FROM dbo.sc_Categories x JOIN dbo.sc_Teams s ON s.teamId = x.defaultTeamId AND s.isActive = 1 WHERE x.categoryId = @cat;
         BEGIN TRAN;
         DECLARE @tid INT;
         INSERT INTO dbo.sc_Tickets (title, description, categoryId, assetId, location, impact, priority, source,

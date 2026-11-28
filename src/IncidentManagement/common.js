@@ -59,14 +59,22 @@ async function loadActor(pool, req) {
   return P.actorOf({ userId: req.user.userID, isAdmin: isAdmin(req), teams: r.recordset });
 }
 
-/** Trưởng nhóm của 1 nhóm (nhóm chưa có trưởng → mọi thành viên) — người nhận thông báo sự cố mới */
+/**
+ * Người nhận thông báo sự cố mới của 1 nhóm: trưởng nhóm (nhóm chưa có trưởng → mọi thành viên).
+ * Sự cố chưa có nhóm (người báo để trống) → trưởng của MỌI nhóm đang hoạt động (cùng quy tắc), để người đúng việc nhận / chuyển nhóm;
+ * chưa nhóm nào có người → admin module 19.
+ */
 async function teamLeads(pool, teamId) {
   if (!teamId) {
-    // sự cố chưa có nhóm → admin module 19
     const r = await pool.request().input('mid', sql.Int, MODULE_ID).query(`
+      SELECT DISTINCT m.userId FROM dbo.sc_TeamMembers m
+      JOIN dbo.sc_Teams t ON t.teamId = m.teamId AND t.isActive = 1
+      JOIN dbo.Users u ON u.userID = m.userId AND u.isDeleted = 0 AND ISNULL(u.isActive, 0) = 1
+      WHERE m.isLead = 1 OR NOT EXISTS (SELECT 1 FROM dbo.sc_TeamMembers x WHERE x.teamId = m.teamId AND x.isLead = 1);
       SELECT um.userId FROM dbo.UserModules um JOIN dbo.Users u ON u.userID = um.userId
-      WHERE um.moduleId = @mid AND um.role = N'admin' AND u.isDeleted = 0 AND ISNULL(u.isActive, 0) = 1`);
-    return r.recordset.map((x) => x.userId);
+      WHERE um.moduleId = @mid AND um.role = N'admin' AND u.isDeleted = 0 AND ISNULL(u.isActive, 0) = 1;`);
+    const leads = r.recordsets[0].map((x) => x.userId);
+    return leads.length ? leads : r.recordsets[1].map((x) => x.userId);
   }
   const r = await pool.request().input('tid', sql.Int, teamId).query(`
     SELECT m.userId, m.isLead FROM dbo.sc_TeamMembers m JOIN dbo.Users u ON u.userID = m.userId

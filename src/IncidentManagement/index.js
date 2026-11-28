@@ -7,6 +7,7 @@
 //   /api/sc/files/upload                    tải ảnh / tệp lên server bk (dùng chung đường lưu tệp của module 18; xem tệp qua /api/rq/f)
 //   /api/sc/tickets*                        → tickets.js (danh sách + số liệu, chi tiết, báo / ghi hộ, sửa, thao tác)
 //   /api/sc/assets*                         → assets.js (thiết bị: danh sách, chi tiết + lịch sử, tra mã QR, thêm / sửa / xoá)
+//   /api/sc/maps*                           → maps.js (bản đồ xưởng dạng lưới: xem + màu thiết bị theo sự cố, vẽ / lưu; sql/21)
 //   /api/sc/admin/{teams,categories}*       → admin.js (admin module 19)
 const express = require('express');
 const { requireAuth } = require('../middleware/auth');
@@ -127,6 +128,7 @@ router.post('/notifications/read', moduleUser, async (req, res) => {
 
 router.use('/', require('./tickets'));
 router.use('/', require('./assets'));
+router.use('/', require('./maps'));
 router.use('/', require('./admin'));
 
 module.exports = router;
