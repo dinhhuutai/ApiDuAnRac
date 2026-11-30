@@ -4,7 +4,9 @@
 //                                           con số huy hiệu (polling 60 giây khi tab mở)
 //   /api/sc/directory                       danh bạ nhân viên đang làm việc (chọn người báo / người xử lý / thành viên nhóm)
 //   /api/sc/notifications[/read]            thông báo trong ứng dụng (+ Web Push gửi từ common.notify)
-//   /api/sc/files/upload                    tải ảnh / tệp lên server bk (dùng chung đường lưu tệp của module 18; xem tệp qua /api/rq/f)
+//   /api/sc/files/upload                    tải ảnh / tệp lên server bk — kho RIÊNG D:\THLA\QuanLySuCo (files.js, từ 2026-11-30)
+//   /api/sc/f?k=&e=&s=                      xem / tải tệp bằng đường dẫn có chữ ký (thẻ <img> không gửi token) — không cần đăng nhập
+//   /api/sc/files/health                    kiểm tra API → kho tệp sự cố trên server bk (không cần đăng nhập)
 //   /api/sc/tickets*                        → tickets.js (danh sách + số liệu, chi tiết, báo / ghi hộ, sửa, thao tác)
 //   /api/sc/assets*                         → assets.js (thiết bị: danh sách, chi tiết + lịch sử, tra mã QR, thêm / sửa / xoá)
 //   /api/sc/maps*                           → maps.js (bản đồ xưởng dạng lưới: xem + màu thiết bị theo sự cố, vẽ / lưu; sql/21)
@@ -13,12 +15,24 @@ const express = require('express');
 const { requireAuth } = require('../middleware/auth');
 const { sql, poolPromise } = require('../db');
 const { profileApply } = require('../utils/orgProfile');
-const F = require('../RequestManagement/files');
+const F = require('./files');
 const C = require('./common');
 const P = require('./rules');
 
 const router = express.Router();
 const { moduleUser, dt, num, handleError, ok, loadActor } = C;
+
+// trước requireAuth: đường dẫn xem tệp tự mang chữ ký + hạn; health không lộ địa chỉ server bk
+router.get('/f', (req, res) => F.proxyView(req, res));
+router.get('/files/health', async (req, res) => {
+  try {
+    res.set('Cache-Control', 'no-store');
+    res.json(await F.checkServer());
+  } catch (err) {
+    console.error('❌ [sc] GET /files/health:', err);
+    res.status(500).json({ ok: false, message: 'Lỗi máy chủ' });
+  }
+});
 
 router.use(requireAuth);
 

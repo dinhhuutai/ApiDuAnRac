@@ -3,7 +3,7 @@
 // Mount trong IncidentManagement/index.js (prefix /api/sc). Luật ở rules.js.
 const express = require('express');
 const { sql, poolPromise } = require('../db');
-const F = require('../RequestManagement/files');
+const F = require('./files'); // kho tệp riêng module 19 (server bk D:\THLA\QuanLySuCo)
 const C = require('./common');
 const P = require('./rules');
 

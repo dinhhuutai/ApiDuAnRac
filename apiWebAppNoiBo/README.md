@@ -1,10 +1,54 @@
-# Lưu tệp module 18 "Quản lý đề xuất" trên server bk — hướng dẫn cài
+# Lưu tệp các module NOIBO trên server bk — hướng dẫn cài
 
 Thư mục này **không chạy trong NOIBO**. Đây là bản để **chép sang API server bk** (`apiWebAppNoiBo`, cổng 5000, sv-backup 10.84.40.34):
 
 ```
 ApiDuAnRac\apiWebAppNoiBo\src\QuanLyYeuCau\api.js   →   D:\THLA\API-canDAcapmuc\apiWebAppNoiBo\src\QuanLyYeuCau\api.js
+ApiDuAnRac\apiWebAppNoiBo\src\QuanLySuCo\api.js     →   D:\THLA\API-canDAcapmuc\apiWebAppNoiBo\src\QuanLySuCo\api.js   (2026-11-30)
 ```
+
+Mỗi module có **kho riêng** = 1 đường dẫn API + 1 thư mục, cùng cách lưu, cùng khoá bí mật:
+
+| Kho | Module | Đường dẫn trên server bk | Thư mục |
+|---|---|---|---|
+| QuanLyYeuCau | 18 Quản lý đề xuất (+ 3 Quản lý dự án) | `/api/server/backup/quan-ly-yeu-cau` | `D:\THLA\QuanLyYeuCau` |
+| **QuanLySuCo** | **19 Quản lý sự cố** | `/api/server/backup/quan-ly-su-co` | `D:\THLA\QuanLySuCo` |
+
+## Cài thêm kho QuanLySuCo (module 19 — làm 2026-11-30, khi đã chạy QuanLyYeuCau)
+
+Trước đây ảnh / tệp sự cố lưu chung `D:\THLA\QuanLyYeuCau`. Từ bản này lưu riêng `D:\THLA\QuanLySuCo`.
+**Thứ tự không quan trọng** — server bk chưa cài thì web tạm lưu ảnh sự cố vào QuanLyYeuCau như cũ, không gián đoạn. Nhưng nên làm ngay:
+
+1. **Sao lưu**: `src\index.js` → `src\index.js.bak-2026-11-30`.
+2. Tạo thư mục `src\QuanLySuCo`, chép **1 file** `src\QuanLySuCo\api.js` vào. **Không sửa `src\QuanLyYeuCau\api.js`** — tệp mới độc lập (bản sao của QuanLyYeuCau, chỉ khác thư mục lưu + tên).
+3. `src\index.js`: thêm 1 dòng ngay dưới dòng `quan-ly-yeu-cau`:
+   ```js
+   app.use('/api/server/backup/quan-ly-yeu-cau', require('./QuanLyYeuCau/api'));
+   // Module 19 "Quản lý sự cố" (web NOIBO) — lưu tệp/ảnh vào D:\THLA\QuanLySuCo
+   app.use('/api/server/backup/quan-ly-su-co', require('./QuanLySuCo/api'));
+   ```
+4. `.env`: **không cần thêm gì** (dùng chung `QLYC_FILE_SECRET`, `QLYC_MAX_FILE_MB`). Muốn đổi thư mục thì thêm `QLSC_FILE_ROOT=…`.
+5. Khởi động lại API server bk (như bước 3 bên dưới). Kiểm tra:
+   ```powershell
+   curl.exe -s http://127.0.0.1:5000/api/server/backup/quan-ly-su-co/health
+   curl.exe -s http://127.0.0.1:5000/api/server/backup/quan-ly-yeu-cau/health
+   curl.exe -s http://127.0.0.1:5000/api/server/backup/mes/ping
+   ```
+   → `"name":"NOIBO QuanLySuCo (server bk)"`, `"name":"NOIBO QuanLyYeuCau (server bk)"`, `{"ok":true}`. Thư mục `D:\THLA\QuanLySuCo` tự xuất hiện.
+   Log không được có `⚠️ [QuanLySuCo] chưa đặt QLYC_FILE_SECRET`.
+6. API NOIBO (máy chủ online + máy dev): **không thêm biến** — tự lấy `RQ_FILE_SERVER_URL` đổi đuôi `quan-ly-yeu-cau` → `quan-ly-su-co`
+   (đặt `SC_FILE_SERVER_URL` nếu muốn trỏ chỗ khác). Deploy backend xong mở **https://api.thuanhunglongan.com/api/sc/files/health** → `"ok":true,"auth":true`.
+7. **Chuyển 11 ảnh sự cố cũ** (28–30/11) sang thư mục mới cho gọn — sau khi xong bước 5 VÀ đã deploy backend: chép `tools\sc-move-files.ps1` (repo NOIBO) sang sv-backup rồi
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File sc-move-files.ps1 -WhatIf   # xem trước
+   powershell -ExecutionPolicy Bypass -File sc-move-files.ps1           # chuyển
+   ```
+   Không chuyển cũng không sao — web xem tệp sự cố không thấy ở QuanLySuCo thì tự tìm ở QuanLyYeuCau.
+8. Sao lưu hằng đêm: thêm 1 tác vụ robocopy cho `D:\THLA\QuanLySuCo` giống mục *Sao lưu* bên dưới.
+
+---
+
+Phần dưới là hướng dẫn cài **kho QuanLyYeuCau** lần đầu (2026-10-08).
 
 ## Cách chạy
 
@@ -158,3 +202,4 @@ Arguments: D:\THLA\QuanLyYeuCau \\<NAS>\backup\QuanLyYeuCau /E /XO /R:1 /W:1 /XD
 - Route (gốc `/api/server/backup/quan-ly-yeu-cau`): `GET /health` · `PUT /files?u=<userId>` (header `X-File-Name` = encodeURIComponent, `X-File-Type`) → `{ key, name, size, mime }` · `PUT /thumb?u=&key=` · `GET /file?key=[&thumb=1][&dl=1&n=]`.
 - Không dùng thư viện ngoài Express (chỉ `fs`, `path`, `crypto`); lỗi trong module không làm sập API server bk (thiếu khoá → chỉ báo lỗi, các API MES/OQC vẫn chạy).
 - Kiểm thử ở máy dev: `node tools/rq-files-test.js` (thư mục gốc NOIBO) — dựng "server bk" bằng Express 4 + đúng file này, 13 bài.
+- Kho QuanLySuCo: `QuanLySuCo/api.js` = **bản sao độc lập** của `QuanLyYeuCau/api.js` (người dùng muốn không đụng tệp module 18 trên server), chỉ khác 8 dòng: thư mục (`QLSC_FILE_ROOT`), tên trong log / `/health`, khoá + giới hạn đọc `QLSC_*` trước rồi mới tới `QLYC_*`. Sửa logic lưu tệp → sửa cả 2 tệp (bài `sc-files-test.js` kiểm 2 tệp chỉ khác đúng 8 dòng đó). Chữ ký server bk tính trên `req.originalUrl` (có `/quan-ly-su-co`) nên 2 kho không lẫn. Phía API NOIBO: `RequestManagement/files.js createStore()` + `IncidentManagement/files.js` (kho "sc": chữ ký tải lên / xem có tiền tố `sc|`, kho cũ = kho module 18 để đọc tệp cũ + tải tạm khi server bk chưa cài). Kiểm: `node tools/sc-files-test.js` — 9 bài.
