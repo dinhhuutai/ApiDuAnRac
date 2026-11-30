@@ -7,8 +7,8 @@
 // Kho tạo bằng createStore(); module.exports của file này = kho module 18 (giữ nguyên mọi hàm như trước).
 //
 // RQ_FILE_SERVER_URL = gốc router module 18:  máy dev     http://10.84.40.34:5000/api/server/backup/quan-ly-yeu-cau
-//                                              production  http://118.69.134.179:5000/api/server/backup/quan-ly-yeu-cau
-//                                              (máy chủ online không vào thẳng 10.84.40.34 — đi qua cổng 5000 router chuyển, như MES)
+//                                              production  http://113.176.95.24:5000/api/server/backup/quan-ly-yeu-cau
+//                                              (máy chủ online không vào thẳng 10.84.40.34 — đi qua IP văn phòng + cổng 5000 router chuyển, như MES; IP đổi từ 118.69.134.179 → 113.176.95.24, 2026-11)
 // Trình duyệt chỉ nói chuyện với API này (https). API chuyển tiếp sang server bk (http):
 //   tải lên : PUT /api/rq/files/upload (đăng nhập)                 → PUT <gốc router>/files?u=<userId>
 //             ảnh thu nhỏ (header X-Thumb-For)                      → PUT <…>/thumb?u=<userId>&key=<mã tệp>

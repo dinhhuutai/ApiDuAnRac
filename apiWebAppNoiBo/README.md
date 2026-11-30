@@ -59,7 +59,7 @@ Trình duyệt (mạng nào cũng được)
 API NOIBO  https://api.thuanhunglongan.com  (171.237.176.73)        máy dev: API NOIBO chạy local
    │ http, có chữ ký HMAC                                              │
    ▼                                                                   ▼
-http://118.69.134.179:5000/api/server/backup/quan-ly-yeu-cau      http://10.84.40.34:5000/api/server/backup/quan-ly-yeu-cau
+http://113.176.95.24:5000/api/server/backup/quan-ly-yeu-cau      http://10.84.40.34:5000/api/server/backup/quan-ly-yeu-cau
    │ router văn phòng chuyển cổng 5000 (đã có sẵn cho MES)             │ (cùng mạng LAN)
    ▼                                                                   ▼
 API server bk (apiWebAppNoiBo, cổng 5000) — router QuanLyYeuCau → lưu vào D:\THLA\QuanLyYeuCau
@@ -158,12 +158,12 @@ Chạy API NOIBO local (`npm run dev`), mở `http://localhost:<PORT>/api/rq/fil
 
 1. Kiểm đường đi (RDP vào máy chủ, PowerShell):
    ```powershell
-   curl.exe -s --max-time 10 http://118.69.134.179:5000/api/server/backup/quan-ly-yeu-cau/health
+   curl.exe -s --max-time 10 http://113.176.95.24:5000/api/server/backup/quan-ly-yeu-cau/health
    ```
    → `{"ok":true,…}`. (Đừng thử `10.84.40.34` từ máy chủ online — không vào thẳng được, xem sự cố MES 2026-08-11.)
 2. `.env` của API NOIBO (thư mục chạy pm2: `pm2.cmd describe <tên-app>` → dòng `exec cwd`) — sao lưu rồi thêm:
    ```
-   RQ_FILE_SERVER_URL=http://118.69.134.179:5000/api/server/backup/quan-ly-yeu-cau
+   RQ_FILE_SERVER_URL=http://113.176.95.24:5000/api/server/backup/quan-ly-yeu-cau
    RQ_FILE_SECRET=<đúng khoá ở bước 1>
    RQ_FILE_MAX_MB=50
    ```
@@ -180,7 +180,7 @@ Chạy API NOIBO local (`npm run dev`), mở `http://localhost:<PORT>/api/rq/fil
 | Thấy | Nguyên nhân |
 |---|---|
 | `"configured":false` | API NOIBO chưa nhận `RQ_FILE_*` (sai thư mục `.env`, chưa reload) |
-| `"reachable":false` + `ECONNREFUSED` / `TIMEOUT` | API server bk không chạy, hoặc (máy chủ online) cổng 5000 router không thông — thử `http://118.69.134.179:5000/api/server/backup/mes/ping` |
+| `"reachable":false` + `ECONNREFUSED` / `TIMEOUT` | API server bk không chạy, hoặc (máy chủ online) cổng 5000 router không thông — thử `http://113.176.95.24:5000/api/server/backup/mes/ping` |
 | `Server bk chưa có API lưu tệp` | Chưa chép `api.js` / chưa thêm dòng `app.use` / chưa khởi động lại API server bk |
 | `"auth":false` + `Chưa cấu hình QLYC_FILE_SECRET` | Thiếu dòng trong `.env` server bk, hoặc chưa khởi động lại |
 | `"auth":false` + `Sai chữ ký` | `QLYC_FILE_SECRET` (server bk) ≠ `RQ_FILE_SECRET` (API NOIBO) |
