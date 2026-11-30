@@ -734,14 +734,22 @@ function newTypeBody(groupName, schema, approverIds, groupId) {
 /**
  * Phân tích cả tệp (xem trước) + dựng cấu hình nhập.
  * @param input    { header, rows }
- * @param env      { users, types: [{ typeId, name, groupId, fields, flow, isActive }], existing: Set(mã đã nhập), previousPeople, importerId }
- * @param settings { people: { base: userId | 0 }, groups: { tên: { target: typeId|'new'|'skip', fieldMap, newGroupId } }, pendingMode }
+ * @param env      { users, types: [{ typeId, name, groupId, fields, flow, isActive }],
+ *                   existing: Map(mã đã nhập → { requestId, status, editCount, touched, batchId }) hoặc Set(mã), previousPeople, importerId }
+ * @param settings { people: { base: userId | 0 }, groups: { tên: { target: typeId|'new'|'skip', fieldMap, newGroupId } }, pendingMode,
+ *                   replace: [mã đã nhập muốn CẬP NHẬT — xoá bản cũ trên NOIBO, nhập lại theo tệp mới] }
+ *
+ * CẬP NHẬT đề xuất đã nhập (2026-11-30): đề xuất nhập khi còn đang chờ trên Base, sau đó Base duyệt xong — người dùng
+ * muốn thay bằng bản mới nhất nhưng bản cũ đã có bước duyệt nên KHÔNG xoá được (luật "đã duyệt thì không ai xoá"),
+ * huỷ thì vẫn bị coi là "đã nhập". Nay chọn "Cập nhật" ở trang nhập: bản cũ bị xoá mềm + bỏ dấu, bản mới tạo theo tệp
+ * (imports.js, trong cùng transaction). Hoàn tác lần nhập → khôi phục bản cũ.
  */
 function analyze(input, env, settings = {}) {
   const read = readRows(input?.header, input?.rows);
   if (read.missing.length) return { missing: read.missing, total: 0 };
   const { rows } = read;
-  const existing = env.existing || new Set();
+  const existing = env.existing instanceof Map ? env.existing : new Map([...(env.existing || [])].map((c) => [c, {}]));
+  const replaceWanted = new Set((Array.isArray(settings.replace) ? settings.replace : []).map((c) => String(c)));
 
   // ---- người ----
   const info = new Map();
@@ -837,19 +845,29 @@ function analyze(input, env, settings = {}) {
   const results = [];
   for (const r of rows) {
     const g = groupCfg[r.group];
-    if (existing.has(r.code)) { results.push({ r, already: true }); continue; }
+    const ex = existing.get(r.code);
+    if (ex && !(replaceWanted.has(r.code) && ex.requestId)) {
+      // đã nhập: vẫn dựng thử (không thêm trường) để biết trên Base đã đổi chưa (vd. chờ duyệt → đã duyệt xong)
+      results.push({ r, already: ex, b: g && !g.skip ? buildRequest(r, ctx) : null });
+      continue;
+    }
     let b = buildRequest(r, ctx);
     if (b.ok && b.warnings.some((w) => w.startsWith('Không chuyển được')) && !g.fields.some((f) => f.key === RAW_KEY)) {
       g.fields.push({ key: RAW_KEY, type: 'textarea', label: RAW_LABEL, required: false, width: 'full', description: 'Giá trị trên Base không đọc được theo loại trường của mẫu — giữ nguyên chữ' });
       b = buildRequest(r, ctx);
     }
-    results.push({ r, b });
+    results.push(ex ? { r, b, replaces: ex } : { r, b });
   }
+  // Base khác bản đang có trên NOIBO: trạng thái khác, hoặc Base có thêm lần sửa
+  const changedOf = (b, ex) => !!b?.ok && (b.request.status !== ex.status || (Number.isInteger(ex.editCount) && b.request.editCount !== ex.editCount));
+  const fresh = results.filter((x) => !x.already);
   const samples = {};
-  for (const x of results) {
+  for (const x of fresh) {
     if (!x.b?.ok || samples[x.r.group]) continue;
     samples[x.r.group] = { code: x.r.code, title: x.b.request.title, fields: groupCfg[x.r.group].fields, values: x.b.request.fieldValues, approvers: x.b.request.approvers, comments: x.b.request.comments, followers: x.b.request.followers, requesterId: x.b.request.requesterId, status: x.b.request.status };
   }
+  const replaceList = fresh.filter((x) => x.replaces && x.b.ok)
+    .map((x) => ({ externalId: x.r.code, requestId: x.replaces.requestId, batchId: x.replaces.batchId ?? null }));
   const byStatus = {};
   for (const r of rows) byStatus[r.status || 'unknown'] = (byStatus[r.status || 'unknown'] || 0) + 1;
   const dates = rows.map((r) => r.createdAt).filter(Boolean).sort();
@@ -859,21 +877,32 @@ function analyze(input, env, settings = {}) {
     errors: read.errors,
     byStatus,
     dateRange: dates.length ? { from: dates[0].slice(0, 10), to: dates[dates.length - 1].slice(0, 10) } : null,
-    willCreate: results.filter((x) => x.b?.ok).length,
+    willCreate: fresh.filter((x) => x.b?.ok).length,
+    willReplace: replaceList.length,
     already: results.filter((x) => x.already).length,
-    skipped: results.filter((x) => x.b && !x.b.ok).length,
-    warned: results.filter((x) => x.b?.ok && x.b.warnings.length).length,
+    changed: results.filter((x) => x.already && x.already.requestId && changedOf(x.b, x.already)).length,
+    skipped: fresh.filter((x) => x.b && !x.b.ok).length,
+    warned: fresh.filter((x) => x.b?.ok && x.b.warnings.length).length,
     people: people.sort((a, b) => Number(!!a.userId) - Number(!!b.userId) || (b.roles.requester + b.roles.approver) - (a.roles.requester + a.roles.approver)),
     userInfo,
     groups,
     samples,
-    rows: results.map(({ r, b, already }) => ({
-      code: r.code, title: r.title, group: r.group, creator: r.creator, status: r.status, createdAt: r.createdAt,
-      state: already ? 'already' : b.ok ? 'ok' : 'skip', reason: already ? 'Đã nhập trước đó' : b.ok ? null : b.reason,
-      warnings: b?.ok ? b.warnings : [],
-    })),
+    rows: results.map(({ r, b, already, replaces }) => {
+      const ex = already || replaces || null;
+      return {
+        code: r.code, title: r.title, group: r.group, creator: r.creator, status: r.status, createdAt: r.createdAt,
+        state: already ? 'already' : b.ok ? 'ok' : 'skip', reason: already ? 'Đã nhập trước đó' : b.ok ? null : b.reason,
+        warnings: !already && b?.ok ? b.warnings : [],
+        // bản đang có trên NOIBO (đề xuất đã nhập) + Base đã đổi chưa + có thao tác trên NOIBO sau khi nhập không
+        existing: ex?.requestId ? {
+          requestId: ex.requestId, status: ex.status || null, touched: !!ex.touched,
+          changed: already ? changedOf(b, ex) : true, baseStatus: b?.ok ? b.request.status : null,
+        } : null,
+        replace: !!replaces && !!b?.ok,
+      };
+    }),
     // để imports.js tạo lần nhập (không gửi về trình duyệt)
-    config: { groups: groupCfg, people: peopleMap, pendingMode: ctx.pendingMode },
+    config: { groups: groupCfg, people: peopleMap, pendingMode: ctx.pendingMode, replaceList },
   };
 }
 

@@ -54,8 +54,14 @@ async function loadEnv(pool, input) {
     FROM dbo.Users u;
     SELECT typeId, groupId, name, fields, flow, isActive FROM dbo.rq_Types WHERE isDeleted = 0 ORDER BY isActive DESC, name;
     SELECT groupId, name FROM dbo.rq_Groups WHERE isActive = 1 ORDER BY sortOrder, name;
-    -- "đã nhập" = còn đề xuất chưa bị xoá; đề xuất nhập rồi mà đã xoá → nhập lại được (INSERT_SQL thay dấu cũ)
-    SELECT x.externalId FROM dbo.rq_ImportRefs x
+    -- "đã nhập" = còn đề xuất chưa bị xoá; đề xuất nhập rồi mà đã xoá → nhập lại được (INSERT_SQL thay dấu cũ).
+    -- touched = có người thao tác trên NOIBO SAU khi nhập (huỷ, duyệt, bình luận, đính kèm…) → báo trước khi "Cập nhật"
+    SELECT x.externalId, x.requestId, x.batchId, rr.status, rr.editCount,
+           CAST(CASE WHEN EXISTS (SELECT 1 FROM dbo.rq_Activities a WHERE a.requestId = x.requestId AND a.action <> N'import' AND a.createdAt >= x.importedAt)
+                       OR EXISTS (SELECT 1 FROM dbo.rq_Comments c WHERE c.requestId = x.requestId AND c.createdAt >= x.importedAt AND c.isDeleted = 0)
+                       OR EXISTS (SELECT 1 FROM dbo.rq_Files f WHERE f.requestId = x.requestId)
+                THEN 1 ELSE 0 END AS bit) AS touched
+    FROM dbo.rq_ImportRefs x
     JOIN dbo.rq_Requests rr ON rr.requestId = x.requestId AND rr.isDeleted = 0
     WHERE x.source = N'base' AND x.externalId IN (SELECT CAST([value] AS NVARCHAR(50)) FROM OPENJSON(@codes));
     SELECT TOP 1 mapping FROM dbo.rq_ImportBatches WHERE source = N'base' AND status <> N'undone' ORDER BY batchId DESC;`);
@@ -64,7 +70,9 @@ async function loadEnv(pool, input) {
     users,
     types: types.map((t) => ({ ...t, isActive: !!t.isActive, fields: D.parseJson(t.fields, []), flow: D.parseJson(t.flow, []) })),
     rqGroups: groups,
-    existing: new Set(refs.map((x) => x.externalId)),
+    existing: new Map(refs.map((x) => [x.externalId, {
+      requestId: x.requestId, batchId: x.batchId, status: x.status, editCount: x.editCount, touched: !!x.touched,
+    }])),
     previousPeople: D.parseJson(last[0]?.mapping, {})?.people || {},
   };
 }
@@ -111,7 +119,9 @@ router.post('/base/batches', async (req, res) => {
     const groups = Object.fromEntries(Object.entries(a.config.groups).map(([name, g]) => [name, {
       skip: g.skip, typeId: g.typeId, typeName: g.typeName, groupId: g.groupId, flow: g.flow, fields: g.fields, plan: g.plan,
     }]));
-    const mapping = { v: 1, people: a.config.people, pendingMode: a.config.pendingMode, groups, createdTypes };
+    // replaceList: đề xuất đã nhập được CẬP NHẬT ở lần này [{ externalId, requestId (bản cũ), batchId (lần nhập của bản cũ) }]
+    // — cố định lúc bấm Nhập (bản cũ nào bị thay), hoàn tác dùng để khôi phục bản cũ
+    const mapping = { v: 1, people: a.config.people, pendingMode: a.config.pendingMode, groups, createdTypes, replaceList: a.config.replaceList };
     const r = await pool.request()
       .input('file', sql.NVarChar(255), String(req.body?.fileName || '').slice(0, 255) || null)
       .input('total', sql.Int, a.total)
@@ -127,9 +137,24 @@ router.post('/base/batches', async (req, res) => {
 // Đề xuất đã có trong rq_ImportRefs (nhập trước / 2 người bấm cùng lúc) bị bỏ qua nhờ UPDLOCK, HOLDLOCK.
 // Dấu "đã nhập" trỏ tới đề xuất ĐÃ XOÁ (xoá trong app / sql xoá mềm) → bỏ dấu đó trước để nhập lại (2026-11-18:
 // người dùng xoá 3 đề xuất nhập sai người tạo rồi nhập lại từ tệp đúng).
+// CẬP NHẬT (@replace, 2026-11-30): bản cũ đúng như lúc bấm Nhập (dấu còn trỏ tới đúng requestId đó) → xoá mềm bản cũ
+// (bỏ qua luật "đã duyệt không xoá" — được thay bằng chính đề xuất đó bản mới hơn từ Base), bỏ dấu, rồi nhập như dòng mới.
 const INSERT_SQL = `
   SET XACT_ABORT ON;
   BEGIN TRAN;
+  DECLARE @rep TABLE (externalId NVARCHAR(50) PRIMARY KEY, requestId INT NOT NULL);
+  INSERT INTO @rep (externalId, requestId)
+  SELECT j.externalId, j.requestId
+  FROM OPENJSON(@replace) WITH (externalId NVARCHAR(50) '$.externalId', requestId INT '$.requestId') j
+  JOIN dbo.rq_ImportRefs x WITH (UPDLOCK, HOLDLOCK) ON x.source = N'base' AND x.externalId = j.externalId AND x.requestId = j.requestId
+  WHERE j.externalId IN (SELECT k.externalId FROM OPENJSON(@reqs) WITH (externalId NVARCHAR(50) '$.externalId') k);
+  UPDATE r SET isDeleted = 1, updatedAt = SYSDATETIME()
+  FROM dbo.rq_Requests r JOIN @rep p ON p.requestId = r.requestId WHERE r.isDeleted = 0;
+  UPDATE n SET isRead = 1 FROM dbo.rq_Notifications n JOIN @rep p ON p.requestId = n.requestId WHERE n.isRead = 0;
+  INSERT INTO dbo.rq_Activities (requestId, userId, action, note)
+  SELECT requestId, @uid, N'delete', N'Thay bằng bản cập nhật nhập từ Base Request (mã đề xuất ' + externalId + N')' FROM @rep;
+  DELETE x FROM dbo.rq_ImportRefs x JOIN @rep p ON x.source = N'base' AND x.externalId = p.externalId;
+
   DELETE x FROM dbo.rq_ImportRefs x
   JOIN dbo.rq_Requests rr ON rr.requestId = x.requestId
   WHERE x.source = N'base' AND rr.isDeleted = 1
@@ -201,13 +226,18 @@ const INSERT_SQL = `
     stepNo INT '$.stepNo', note NVARCHAR(1000) '$.note', at VARCHAR(19) '$.at') j
   JOIN @map m ON m.idx = j.idx
   ORDER BY j.idx, j.seq;
+  -- bản mới ghi rõ thay cho đề xuất nào (bản cũ đã xoá, vẫn còn trong DB)
+  INSERT INTO dbo.rq_Activities (requestId, userId, action, note)
+  SELECT m.requestId, @uid, N'import', N'Cập nhật bản mới từ Base — thay đề xuất #' + CAST(p.requestId AS NVARCHAR(20)) + N' (đã xoá)'
+  FROM @src s JOIN @map m ON m.idx = s.idx JOIN @rep p ON p.externalId = s.externalId;
 
   DECLARE @created INT = (SELECT COUNT(*) FROM @map);
   UPDATE dbo.rq_ImportBatches
   SET createdCount = createdCount + @created, skippedCount = skippedCount + @skipped + (@sent - @created)
   WHERE batchId = @batchId;
   COMMIT;
-  SELECT s.externalId, m.requestId FROM @src s JOIN @map m ON m.idx = s.idx;`;
+  SELECT s.externalId, m.requestId FROM @src s JOIN @map m ON m.idx = s.idx;
+  SELECT COUNT(*) AS replaced FROM @rep;`;
 
 /** Ảnh chụp người gửi (họ tên, MSNV, phòng, tổ, chức danh) — như lúc gửi đề xuất trên NOIBO */
 async function loadProfiles(pool, ids) {
@@ -247,6 +277,7 @@ router.post('/base/batches/:id/rows', async (req, res) => {
       ...built.filter((x) => !x.b.ok).map((x) => ({ code: x.r.code, reason: x.b.reason }))];
 
     let createdIds = [];
+    let replaced = 0;
     if (good.length) {
       const profiles = await loadProfiles(pool, [...new Set(good.map((x) => x.b.request.requesterId))]);
       const groupNames = Object.keys(ctx.groups);
@@ -268,8 +299,12 @@ router.post('/base/batches/:id/rows', async (req, res) => {
         q.comments.forEach((c, seq) => comments.push({ idx, seq, ...c }));
         q.activities.forEach((a, seq) => activities.push({ idx, seq, ...a }));
       });
+      const inChunk = new Set(good.map((x) => x.b.request.externalId));
+      const replace = (Array.isArray(cfg.replaceList) ? cfg.replaceList : []).filter((x) => inChunk.has(x.externalId));
       const r = await pool.request()
         .input('batchId', sql.Int, batchId)
+        .input('uid', sql.Int, uid)
+        .input('replace', sql.NVarChar(sql.MAX), JSON.stringify(replace))
         .input('sent', sql.Int, good.length)
         .input('skipped', sql.Int, skipped.length)
         .input('reqs', sql.NVarChar(sql.MAX), JSON.stringify(reqs))
@@ -279,13 +314,15 @@ router.post('/base/batches/:id/rows', async (req, res) => {
         .input('comments', sql.NVarChar(sql.MAX), JSON.stringify(comments))
         .input('activities', sql.NVarChar(sql.MAX), JSON.stringify(activities))
         .query(INSERT_SQL);
-      createdIds = r.recordset.map((x) => x.requestId);
+      createdIds = r.recordsets[0].map((x) => x.requestId);
+      replaced = r.recordsets[1]?.[0]?.replaced || 0;
     } else if (skipped.length) {
       await pool.request().input('id', sql.Int, batchId).input('n', sql.Int, skipped.length)
         .query(`UPDATE dbo.rq_ImportBatches SET skippedCount = skippedCount + @n WHERE batchId = @id`);
     }
     ok(req, res, {
       created: createdIds.length,
+      replaced,
       duplicates: good.length - createdIds.length,
       skipped,
       warned: good.filter((x) => x.b.warnings.length).length,
@@ -328,6 +365,7 @@ router.get('/batches', async (req, res) => {
 // Hoàn tác (sửa nhầm khi nhập): xoá mềm đề xuất của lần nhập + bỏ dấu "đã nhập" để nhập lại được. Bỏ qua quy tắc
 // "đã duyệt thì không xoá" vì đây là dữ liệu vừa nhập. Đề xuất đã có người thao tác SAU khi nhập (duyệt, bình luận,
 // tệp…) thì giữ lại. Mẫu đề xuất tạo khi nhập không bị xoá (xoá tay ở "Mẫu đề xuất" nếu cần).
+// Lần nhập có CẬP NHẬT (mapping.replaceList): bản mới bị hoàn tác → khôi phục bản cũ nó đã thay + dấu "đã nhập" cũ.
 router.post('/batches/:id/undo', async (req, res) => {
   try {
     const batchId = parseId(req.params.id);
@@ -336,8 +374,8 @@ router.post('/batches/:id/undo', async (req, res) => {
     const r = await pool.request().input('id', sql.Int, batchId).input('uid', sql.Int, req.user.userID).query(`
       SET XACT_ABORT ON;
       BEGIN TRAN;
-      DECLARE @at DATETIME2, @st NVARCHAR(20);
-      SELECT @at = createdAt, @st = status FROM dbo.rq_ImportBatches WITH (UPDLOCK, HOLDLOCK) WHERE batchId = @id;
+      DECLARE @at DATETIME2, @st NVARCHAR(20), @mapping NVARCHAR(MAX);
+      SELECT @at = createdAt, @st = status, @mapping = mapping FROM dbo.rq_ImportBatches WITH (UPDLOCK, HOLDLOCK) WHERE batchId = @id;
       IF @at IS NULL THROW 50121, N'Không tìm thấy lần nhập', 1;
       IF @st = N'undone' THROW 50122, N'Lần nhập này đã hoàn tác rồi', 1;
       DECLARE @del TABLE (requestId INT PRIMARY KEY);
@@ -347,19 +385,35 @@ router.post('/batches/:id/undo', async (req, res) => {
         AND NOT EXISTS (SELECT 1 FROM dbo.rq_Activities a WHERE a.requestId = x.requestId AND a.action <> N'import' AND a.createdAt >= @at)
         AND NOT EXISTS (SELECT 1 FROM dbo.rq_Comments c WHERE c.requestId = x.requestId AND c.createdAt >= @at)
         AND NOT EXISTS (SELECT 1 FROM dbo.rq_Files f WHERE f.requestId = x.requestId);
+      -- bản cũ cần khôi phục: mã Base của bản mới đang hoàn tác nằm trong replaceList của lần nhập này
+      DECLARE @restore TABLE (externalId NVARCHAR(50) PRIMARY KEY, externalCode NVARCHAR(50), oldId INT NOT NULL, oldBatch INT NULL);
+      INSERT INTO @restore (externalId, externalCode, oldId, oldBatch)
+      SELECT x.externalId, x.externalCode, j.requestId, j.batchId
+      FROM dbo.rq_ImportRefs x JOIN @del d ON d.requestId = x.requestId
+      JOIN OPENJSON(ISNULL(@mapping, N'{}'), N'$.replaceList') WITH (externalId NVARCHAR(50) '$.externalId', requestId INT '$.requestId', batchId INT '$.batchId') j
+        ON j.externalId = x.externalId
+      WHERE x.source = N'base';
       UPDATE r SET isDeleted = 1, updatedAt = SYSDATETIME()
       FROM dbo.rq_Requests r JOIN @del d ON d.requestId = r.requestId;
       UPDATE n SET isRead = 1 FROM dbo.rq_Notifications n JOIN @del d ON d.requestId = n.requestId WHERE n.isRead = 0;
       INSERT INTO dbo.rq_Activities (requestId, userId, action, note)
       SELECT requestId, @uid, N'delete', N'Hoàn tác nhập từ Base Request' FROM @del;
       DELETE x FROM dbo.rq_ImportRefs x JOIN @del d ON d.requestId = x.requestId;
+      UPDATE r SET isDeleted = 0, updatedAt = SYSDATETIME()
+      FROM dbo.rq_Requests r JOIN @restore s ON s.oldId = r.requestId WHERE r.isDeleted = 1;
+      INSERT INTO dbo.rq_ImportRefs (source, externalId, externalCode, requestId, batchId)
+      SELECT N'base', s.externalId, s.externalCode, s.oldId, s.oldBatch FROM @restore s
+      WHERE s.oldBatch IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.rq_ImportBatches b WHERE b.batchId = s.oldBatch)
+        AND NOT EXISTS (SELECT 1 FROM dbo.rq_ImportRefs x WHERE x.source = N'base' AND x.externalId = s.externalId);
+      INSERT INTO dbo.rq_Activities (requestId, userId, action, note)
+      SELECT oldId, @uid, N'import', N'Khôi phục — hoàn tác lần cập nhật từ Base #' + CAST(@id AS NVARCHAR(20)) FROM @restore;
       DECLARE @kept INT = (SELECT COUNT(*) FROM dbo.rq_ImportRefs WHERE batchId = @id);
       UPDATE dbo.rq_ImportBatches
       SET status = CASE WHEN @kept = 0 THEN N'undone' ELSE N'done' END, createdCount = @kept,
           finishedAt = ISNULL(finishedAt, SYSDATETIME()), undoneBy = @uid, undoneAt = SYSDATETIME()
       WHERE batchId = @id;
       COMMIT;
-      SELECT (SELECT COUNT(*) FROM @del) AS removed, @kept AS kept;`);
+      SELECT (SELECT COUNT(*) FROM @del) AS removed, @kept AS kept, (SELECT COUNT(*) FROM @restore) AS restored;`);
     ok(req, res, r.recordset[0]);
   } catch (err) { fail(res, err, 'POST /admin/import/batches/:id/undo'); }
 });
