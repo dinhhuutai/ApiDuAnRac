@@ -127,6 +127,7 @@ app.use('/api/ggSheet', require('./GgSheet/api'));
 app.use('/api/fm', require('./FormManagement/api')); // Module 9 — Biểu mẫu nội bộ (bảng fm_*, org_*)
 if (isModuleEnabled(18)) app.use('/api/rq', require('./RequestManagement')); // Module 18 — Quản lý đề xuất (bảng rq_*)
 if (isModuleEnabled(19)) app.use('/api/sc', require('./IncidentManagement')); // Module 19 — Quản lý sự cố (bảng sc_*, sql/20)
+if (isModuleEnabled(20)) app.use('/api/hr', require('./HRM')); // Module 20 — Nhân sự (HRM): tăng ca (bảng hr_*, sql/22)
 
 
 app.get("/users/get", async (req, res) => {
