@@ -1,14 +1,15 @@
 
 # ===== NOIBO bản thử (thêm vào CUỐI Caddyfile của MES, không sửa phần trên) =====
-# Dữ liệu sao có bảng lương thật → chỉ cho IP văn phòng vào.
+# Dữ liệu sao có bảng lương thật → chỉ cho IP văn phòng (và IP thêm lúc cài) vào.
 noibo-test.thuanhunglongan.com {
 	@nguoi_ngoai not remote_ip 118.69.134.179 113.176.95.24
-	respond @nguoi_ngoai "Chi mo trong mang cong ty" 403
+	respond @nguoi_ngoai "Ban thu chi mo cho IP duoc phep. IP cua ban: {remote_host}" 403
 	reverse_proxy noibo-web:80
 }
 
 api-noibo-test.thuanhunglongan.com {
 	@nguoi_ngoai not remote_ip 118.69.134.179 113.176.95.24
-	respond @nguoi_ngoai "Chi mo trong mang cong ty" 403
+	respond @nguoi_ngoai "Ban thu chi mo cho IP duoc phep. IP cua ban: {remote_host}" 403
+	encode zstd gzip
 	reverse_proxy noibo-api:5000
 }
