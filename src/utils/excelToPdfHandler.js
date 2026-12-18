@@ -17,7 +17,11 @@ async function convertExcelsToPdf(files) {
 
   // 1 Chrome cho mọi file (trước đây mỗi file 1 Chrome, ~150–300 MB/lần), và
   // luôn đóng Chrome + xoá file tạm kể cả khi lỗi — server chỉ có 4 GB RAM.
-  const browser = await puppeteer.launch({ headless: true });
+  const browser = await puppeteer.launch({
+    headless: true,
+    // Trong Docker Chrome không dùng được sandbox riêng (container đã cách ly)
+    args: process.env.PUPPETEER_NO_SANDBOX === 'true' ? ['--no-sandbox', '--disable-dev-shm-usage'] : [],
+  });
   try {
     for (const file of files) {
       const htmlPath = path.join(__dirname, '../uploads', `${file.filename}.html`);

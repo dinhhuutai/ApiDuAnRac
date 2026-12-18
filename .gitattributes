@@ -1,0 +1,2 @@
+# Script / cấu hình chạy trên Linux phải giữ xuống dòng kiểu LF (Windows không được đổi sang CRLF)
+deploy/** text eol=lf

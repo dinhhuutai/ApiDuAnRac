@@ -1,0 +1,129 @@
+# Web nội bộ NOIBO chạy bằng Docker. Thư mục trên máy chủ:
+#   /opt/noibo/backend   (repo ApiDuAnRac — file này ở backend/deploy)      /opt/noibo/frontend  (repo dashboardDuanRac)
+# Mọi lệnh đứng ở /opt/noibo/backend/deploy.
+#
+#   noibo-db     SQL Server 2022 Express   volume noibo_mssql
+#   noibo-api    API Node                  volume noibo_uploads (thay D:\uploads)
+#   noibo-web    giao diện (nginx)
+#   noibo-files  kho tệp Đề xuất / Dự án / Sự cố   volume noibo_files. Bản thử luôn dùng kho này (không đụng SV-BACKUP)
+#
+# KHÔNG mở cổng 80/443: Caddy của MES chuyển vào qua mạng `proxy`.
+# Tên dịch vụ đều có tiền tố noibo-: Compose tự đặt tên dịch vụ làm tên miền trong MỌI mạng nó nối vào, nên đặt `api`/`web`/`db`
+# thì Caddy có thể gọi nhầm giữa MES và NOIBO.
+name: noibo
+
+x-log: &log
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  noibo-db:
+    # Ghim đúng bản để không tự đổi phiên bản
+    image: mcr.microsoft.com/mssql/server:2022-CU28-GDR1-ubuntu-22.04
+    container_name: noibo-db
+    hostname: noibo-db
+    restart: unless-stopped
+    logging: *log
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Express
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Chua co file .env - chay ./tao-cau-hinh.sh thu}
+      MSSQL_COLLATION: SQL_Latin1_General_CP1_CI_AS
+      MSSQL_MEMORY_LIMIT_MB: "2048"
+      TZ: Asia/Ho_Chi_Minh
+    mem_limit: 3g
+    cpus: 4
+    stop_grace_period: 60s
+    ports:
+      - "127.0.0.1:14330:1433"      # chỉ trong máy chủ; SSMS vào qua đường SSH
+    volumes:
+      - mssql:/var/opt/mssql
+      - ./sao-luu:/sao-luu
+    networks: [default]
+    healthcheck:
+      test: ["CMD-SHELL", "SQLCMDPASSWORD=\"$$MSSQL_SA_PASSWORD\" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -l 5 -Q 'SELECT 1' >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  noibo-files:
+    image: noibo-api:latest
+    pull_policy: never
+    container_name: noibo-files
+    init: true
+    restart: unless-stopped
+    logging: *log
+    command: ["node", "apiWebAppNoiBo/server.js"]
+    environment:
+      PORT: "5000"
+      TZ: Asia/Ho_Chi_Minh
+      QLYC_FILE_SECRET: ${RQ_FILE_SECRET:?Thieu RQ_FILE_SECRET trong .env}
+      QLYC_FILE_ROOT: /data/files/QuanLyYeuCau
+      QLSC_FILE_ROOT: /data/files/QuanLySuCo
+    mem_limit: 256m
+    cpus: 1
+    volumes:
+      - files:/data/files
+    networks: [default]
+    healthcheck: &hc
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  noibo-api:
+    build:
+      context: ../..
+      dockerfile: backend/deploy/backend.Dockerfile
+    image: noibo-api:latest
+    container_name: noibo-api
+    init: true
+    restart: unless-stopped
+    logging: *log
+    env_file: ./noibo.env
+    environment:
+      NODE_ENV: production
+      PORT: "5000"
+      SQL_SERVER: noibo-db
+      SQL_PORT: "1433"
+      SQL_ENCRYPT: "false"
+      UPLOAD_ROOT: /data/uploads
+      RQ_FILE_SECRET: ${RQ_FILE_SECRET}
+      TZ: Asia/Ho_Chi_Minh
+    mem_limit: 1536m
+    cpus: 2
+    volumes:
+      - uploads:/data/uploads
+    networks: [default, proxy]
+    depends_on:
+      noibo-db:
+        condition: service_healthy
+    healthcheck: *hc
+
+  noibo-web:
+    build:
+      context: ../..
+      dockerfile: backend/deploy/frontend.Dockerfile
+      args:
+        API_URL: ${API_URL:?Thieu API_URL trong .env}
+    image: noibo-web:latest
+    container_name: noibo-web
+    restart: unless-stopped
+    logging: *log
+    mem_limit: 128m
+    cpus: 1
+    networks: [proxy]
+
+networks:
+  default:
+  proxy:
+    external: true
+
+volumes:
+  mssql:
+  uploads:
+  files:

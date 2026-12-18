@@ -1,20 +1,26 @@
 // mailer.js
 const nodemailer = require("nodemailer");
+const { MAIL_ENABLED } = require("../config/outbound");
 
 const transporter = nodemailer.createTransport({
   host: "smtp.gmail.com",
   port: 587,
   secure: false,
   auth: {
-    user: "dinhhuutai317678@gmail.com",
-    pass: "vasj wyfv qsxp uaxb",
+    user: process.env.MAIL_USER,
+    pass: process.env.MAIL_PASSWORD,
   },
 });
 
 async function sendSuggestionEmail({ to, subject, html }) {
+  if (!MAIL_ENABLED || !process.env.MAIL_USER) {
+    console.log("📧 [tắt gửi email] không gửi:", subject);
+    return { success: false, skipped: true };
+  }
+
   try {
     const info = await transporter.sendMail({
-      from: '"Hòm thư Góp ý Thuận Hưng Long An" <dinhhuutai317678@gmail.com>',
+      from: `"Hòm thư Góp ý Thuận Hưng Long An" <${process.env.MAIL_USER}>`,
       to,
       subject,
       html,

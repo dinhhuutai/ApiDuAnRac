@@ -1,0 +1,11 @@
+**
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/.babelrc
+!frontend/config-overrides.js
+!frontend/jsconfig.json
+!frontend/postcss.config.js
+!frontend/tailwind.config.js
+!frontend/public/**
+!frontend/src/**
+!backend/deploy/nginx.conf

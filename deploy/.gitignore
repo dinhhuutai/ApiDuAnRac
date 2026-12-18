@@ -1,0 +1,5 @@
+.env
+noibo.env
+noibo.env.that
+*.bak-*
+sao-luu/

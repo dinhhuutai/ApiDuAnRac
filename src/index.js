@@ -21,6 +21,7 @@ const internalApi = axios.create({
 });
 
 // VAPID (ví dụ)
+require('./config/outbound'); // công tắc PUSH_ENABLED / MAIL_ENABLED — phải nạp trước khi dùng web-push
 const webpush = require('web-push');
 webpush.setVapidDetails(
   process.env.VAPID_SUBJECT,       // 'mailto:...'
@@ -59,8 +60,6 @@ const { webPushLunchOrder } = require('./WebPush/pushRoutes');
 const { requireAuth } = require('./middleware/auth');
 
 
-const SECRET = "Tai31072002@";
-
 const app = express();
 const port = process.env.PORT || 5000;
 
@@ -84,8 +83,11 @@ app.use(
 );
 
 
+// CORS_ORIGINS (cách nhau dấu phẩy) thay hẳn danh sách mặc định — dùng cho bản thử noibo-test
+const corsFromEnv = (process.env.CORS_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
+
 app.use(cors({
-  origin: [
+  origin: corsFromEnv.length ? corsFromEnv : [
     'https://master.d3q09n8s04589q.amplifyapp.com',
     'https://master.d3q09n8s04589q.amplifyapp.com/login',
     'http://localhost:3000',

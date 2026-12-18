@@ -112,6 +112,8 @@ function cleanName(raw) {
   const ext = extOf(s);
   let base = (ext ? s.slice(0, -(ext.length + 1)) : s).replace(/^[. ]+/, '').replace(/[. ]+$/, '');
   base = Array.from(base).slice(0, 120).join('').replace(/[. ]+$/, '') || 'tep';
+  // Linux giới hạn tên tệp 255 BYTE (chữ có dấu tốn 2–3 byte) — chừa chỗ cho đuôi, " (12)" và tệp phụ .json
+  while (Buffer.byteLength(base) > 200) base = Array.from(base).slice(0, -1).join('').replace(/[. ]+$/, '') || 'tep';
   if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(base)) base = `_${base}`; // tên Windows cấm
   return { base, ext };
 }
