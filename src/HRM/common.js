@@ -36,6 +36,9 @@ function handleError(res, err, where) {
   if (err?.number === 208 && /hr_/.test(err.message || '')) {
     return res.status(503).json({ success: false, message: 'Chưa tạo bảng module Nhân sự — cần chạy sql/22_hrm_overtime.sql' });
   }
+  if (err?.number === 547 && /CK_hr_OtApprovers_step/.test(err.message || '')) {
+    return res.status(503).json({ success: false, message: 'Cơ sở dữ liệu chưa có cấp "Tổ trưởng" — cần chạy sql/23_hrm_four_levels.sql' });
+  }
   console.error(`❌ [hr] ${where}:`, err);
   return res.status(500).json({ success: false, message: 'Lỗi máy chủ, vui lòng thử lại' });
 }
@@ -67,6 +70,17 @@ const VIEW_SQL = `(@admin = 1 OR @all = 1 OR p.createdBy = @uid
   OR p.departmentId IN (SELECT CAST([value] AS INT) FROM OPENJSON(@depts))
   OR EXISTS (SELECT 1 FROM dbo.hr_OtApprovals ax WHERE ax.planId = p.planId AND ax.userId = @uid)
   OR EXISTS (SELECT 1 FROM dbo.hr_OtWorkers wx WHERE wx.planId = p.planId AND wx.userId = @uid))`;
+
+/**
+ * @uid là người xác nhận kết quả của phiếu p (cần @uid) — cùng luật với rules.confirmerIds:
+ * người duyệt cấp quản lý (từ cấp MANAGER_STEP) thấp nhất không phải người lập; không có thì cấp thấp nhất không phải người lập.
+ */
+const CONFIRMER_SQL = `EXISTS (SELECT 1 FROM dbo.hr_OtApprovals ac WHERE ac.planId = p.planId AND ac.userId = @uid AND ac.userId <> p.createdBy
+  AND ac.stepNo = COALESCE(
+    (SELECT MIN(b.stepNo) FROM dbo.hr_OtApprovals b WHERE b.planId = p.planId AND b.userId <> p.createdBy AND b.stepNo >= ${P.MANAGER_STEP}),
+    (SELECT MIN(b.stepNo) FROM dbo.hr_OtApprovals b WHERE b.planId = p.planId AND b.userId <> p.createdBy)))`;
+/** @uid là tổ trưởng (cấp 1) của phiếu p — rules.leaderIds */
+const LEADER_SQL = `EXISTS (SELECT 1 FROM dbo.hr_OtApprovals al WHERE al.planId = p.planId AND al.userId = @uid AND al.stepNo = 1)`;
 
 /** Gắn tham số phạm vi xem vào request */
 const scopeInputs = (request, a) => request
@@ -109,5 +123,5 @@ async function notify(n) {
 
 module.exports = {
   MODULE_ID, moduleUser, moduleAdmin, isAdmin, dt, d10, num, parseId, httpError, handleError, ok,
-  loadActor, VIEW_SQL, scopeInputs, notify, later,
+  loadActor, VIEW_SQL, CONFIRMER_SQL, LEADER_SQL, scopeInputs, notify, later,
 };

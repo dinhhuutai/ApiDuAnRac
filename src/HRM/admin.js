@@ -1,4 +1,5 @@
-// HRM/admin.js — admin module 20: người duyệt tăng ca từng cấp (theo phòng / mọi phòng).
+// HRM/admin.js — admin module 20 (MỌI route ở đây đều qua moduleAdmin = UserModules.role 'admin' của module 20):
+// danh sách người duyệt tăng ca từng cấp (theo phòng / mọi phòng). Trang tổng quan: report.js GET /admin/dashboard.
 const express = require('express');
 const { sql, poolPromise } = require('../db');
 const C = require('./common');
@@ -19,11 +20,11 @@ router.get('/admin/approvers', moduleAdmin, async (req, res) => {
   } catch (err) { handleError(res, err, 'GET /admin/approvers'); }
 });
 
-// { stepNo: 1|2|3, departmentId: số | null (mọi phòng), userIds: [] } — người chưa có quyền module 20 được cấp 'user'
+// { stepNo: 1|2|3|4, departmentId: số | null (mọi phòng), userIds: [] } — người chưa có quyền module 20 được cấp 'user'
 router.post('/admin/approvers', moduleAdmin, async (req, res) => {
   try {
     const stepNo = Number(req.body?.stepNo);
-    if (![1, 2, 3].includes(stepNo)) throw new P.ValidationError('Chọn cấp duyệt');
+    if (!P.STEP_NOS.includes(stepNo)) throw new P.ValidationError('Chọn cấp duyệt');
     const departmentId = P.idOrNull(req.body?.departmentId);
     const userIds = P.ids(req.body?.userIds, 50);
     if (!userIds.length) throw new P.ValidationError('Chọn người duyệt');
@@ -59,7 +60,7 @@ router.delete('/admin/approvers/:id', moduleAdmin, async (req, res) => {
     const pool = await poolPromise;
     const r = await pool.request().input('id', sql.Int, id).query('DELETE FROM dbo.hr_OtApprovers WHERE approverId = @id');
     if (!r.rowsAffected[0]) throw httpError(404, 'Không tìm thấy — tải lại trang');
-    // phiếu đang chờ người này duyệt vẫn giữ người cũ (bản chụp lúc gửi); phiếu mới dùng danh sách mới
+    // phiếu đang chờ người này duyệt vẫn giữ người cũ (bản chụp lúc gửi); phiếu mới không chọn được người này nữa
     ok(req, res, { removed: true });
   } catch (err) { handleError(res, err, 'DELETE /admin/approvers/:id'); }
 });

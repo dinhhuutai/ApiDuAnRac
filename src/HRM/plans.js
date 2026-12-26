@@ -19,16 +19,14 @@ const likeEsc = (s) => s.replace(/[[%_]/g, (c) => `[${c}]`);
 const dec = (v) => (v === null || v === undefined ? null : Number(v));
 const planOut = (p) => ({ ...p, code: P.code(p.planId), plannedHours: dec(p.plannedHours), actualHours: dec(p.actualHours) });
 
-/** Người xác nhận kết quả của phiếu p (SQL) = người duyệt cấp thấp nhất */
-const CONFIRMER_SQL = `EXISTS (SELECT 1 FROM dbo.hr_OtApprovals ac WHERE ac.planId = p.planId AND ac.userId = @uid
-  AND ac.stepNo = (SELECT MIN(b.stepNo) FROM dbo.hr_OtApprovals b WHERE b.planId = p.planId))`;
+const { CONFIRMER_SQL, LEADER_SQL } = C;
 const BOX_SQL = {
   all: '1 = 1',
   mine: 'p.createdBy = @uid',
   approve: `p.status = N'pending' AND EXISTS (SELECT 1 FROM dbo.hr_OtApprovals ap WHERE ap.planId = p.planId AND ap.userId = @uid
     AND ap.status = N'pending' AND ap.stepNo = p.currentStep)`,
   confirm: `p.status = N'reported' AND (@admin = 1 OR ${CONFIRMER_SQL})`,
-  report: `p.status = N'approved' AND p.workDate <= CONVERT(date, @today, 23) AND (p.createdBy = @uid OR ${CONFIRMER_SQL})`,
+  report: `p.status = N'approved' AND p.workDate <= CONVERT(date, @today, 23) AND (p.createdBy = @uid OR ${LEADER_SQL} OR ${CONFIRMER_SQL})`,
   worker: 'EXISTS (SELECT 1 FROM dbo.hr_OtWorkers ww WHERE ww.planId = p.planId AND ww.userId = @uid)',
 };
 const STATUS_SQL = {
@@ -148,10 +146,35 @@ router.get('/plans/:id', moduleUser, async (req, res) => {
       approvals: x.approvals,
       events: r.recordset.map((e) => ({ ...e, eventId: num(e.eventId), stepName: e.stepNo ? P.stepName(e.stepNo) : null })),
       actions: P.allowedActions(x.plan, a, x.approvals),
-      confirmerIds: P.confirmerIds(x.approvals),
+      confirmerIds: P.confirmerIds(x.approvals, x.plan.createdBy),
       now: P.now(),
     });
   } catch (err) { handleError(res, err, 'GET /plans/:id'); }
+});
+
+/* ============================ NGƯỜI DUYỆT CHỌN ĐƯỢC ============================ */
+
+// ?departmentId → [{ stepNo, name, users: [{ userId, fullName, msnv, avatar, departmentName, scope: 'dept' | 'all' }] }]
+// Danh sách của mỗi cấp = người admin cài cho phòng đó + người cài cho "mọi phòng" (rules.candidates).
+router.get('/approver-options', moduleUser, async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    const dept = parseId(req.query.departmentId);
+    const r = await pool.request().input('dept', sql.Int, dept).query(`
+      SELECT a.stepNo, a.departmentId, a.userId, u.fullName, u.msnv, u.avatar
+      FROM dbo.hr_OtApprovers a JOIN dbo.Users u ON u.userID = a.userId AND u.isDeleted = 0 AND ISNULL(u.isActive, 0) = 1
+      WHERE a.departmentId IS NULL OR a.departmentId = @dept`);
+    const cand = P.candidates(r.recordset, dept);
+    const byId = new Map(r.recordset.map((x) => [x.userId, x]));
+    ok(req, res, P.STEPS.map((s) => ({
+      ...s,
+      users: cand[s.stepNo].map((id) => {
+        const x = byId.get(id);
+        const own = r.recordset.some((y) => y.userId === id && Number(y.stepNo) === s.stepNo && y.departmentId != null);
+        return { userId: id, fullName: x.fullName, msnv: x.msnv, avatar: x.avatar, scope: own ? 'dept' : 'all' };
+      }),
+    })));
+  } catch (err) { handleError(res, err, 'GET /approver-options'); }
 });
 
 /* ================================ LẬP / SỬA ================================ */
@@ -179,19 +202,27 @@ const WRITE_SQL = `
   INSERT INTO dbo.hr_OtWorkers (lineId, planId, userId, msnv, fullName)
   SELECT l.lineId, @pid, w.userId, COALESCE(u.msnv, w.msnv), COALESCE(u.fullName, w.fullName)
   FROM ${WORKERS_JSON} JOIN dbo.hr_OtLines l ON l.planId = @pid AND l.seq = w.seq LEFT JOIN dbo.Users u ON u.userID = w.userId;
-  INSERT INTO dbo.hr_OtApprovals (planId, stepNo, userId, status)
-  SELECT @pid, x.stepNo, x.userId, x.status FROM OPENJSON(@approvals) WITH (stepNo TINYINT '$.stepNo', userId INT '$.userId', status NVARCHAR(10) '$.status') x;`;
+  IF EXISTS (SELECT 1 FROM OPENJSON(@approvals) WITH (userId INT '$.userId') x
+             WHERE NOT EXISTS (SELECT 1 FROM dbo.Users u WHERE u.userID = x.userId AND u.isDeleted = 0 AND ISNULL(u.isActive, 0) = 1))
+    THROW 50304, N'Người duyệt đã chọn không còn làm việc — tải lại trang rồi chọn lại', 1;
+  INSERT INTO dbo.hr_OtApprovals (planId, stepNo, userId, status, note, actedAt)
+  SELECT @pid, x.stepNo, x.userId, x.status, CASE WHEN x.self = 1 THEN N'Người lập phiếu' END, CASE WHEN x.self = 1 THEN SYSDATETIME() END
+  FROM OPENJSON(@approvals) WITH (stepNo TINYINT '$.stepNo', userId INT '$.userId', status NVARCHAR(10) '$.status', self BIT '$.self') x;`;
 
-/** Chuẩn hoá phiếu + quy trình duyệt → tham số chung của lập / sửa */
-// creatorId: người lập (quy trình bỏ qua cấp mà người lập là người duyệt) — khác người thao tác khi admin sửa hộ
+/** Người duyệt đang cài (chỉ người còn làm việc) — dùng chung cho lập phiếu và danh sách chọn */
+const APPROVERS_SQL = `SELECT a.stepNo, a.departmentId, a.userId FROM dbo.hr_OtApprovers a
+  JOIN dbo.Users u ON u.userID = a.userId AND u.isDeleted = 0 AND ISNULL(u.isActive, 0) = 1`;
+
+/** Chuẩn hoá phiếu + quy trình duyệt (người lập chọn 1 người mỗi cấp: body.approvers) → tham số chung của lập / sửa */
+// creatorId: người lập (cấp người lập tự chọn mình = tự ký) — khác người thao tác khi admin sửa hộ
 async function prepare(pool, req, a, creatorId = a.userId) {
   const def = P.normalizePlan(req.body);
-  const r = await pool.request().query('SELECT stepNo, departmentId, userId FROM dbo.hr_OtApprovers');
-  const flow = P.resolveFlow(r.recordset, def.departmentId, creatorId);
+  const r = await pool.request().query(APPROVERS_SQL);
+  const flow = P.resolveFlow(r.recordset, def.departmentId, creatorId, req.body?.approvers);
   const approvals = P.approvalRows(flow);
   const totals = P.planTotals(def.lines);
   const workers = def.lines.flatMap((l) => l.workers.map((w) => ({ seq: l.seq, ...w })));
-  const status = flow.steps.length ? 'pending' : 'approved'; // người lập duyệt được mọi cấp → duyệt luôn
+  const status = flow.steps.length ? 'pending' : 'approved'; // người lập tự ký mọi cấp → duyệt luôn
   const request = pool.request()
     .input('uid', sql.Int, a.userId).input('workDate', sql.VarChar(10), def.workDate)
     .input('dept', sql.Int, def.departmentId).input('team', sql.Int, def.teamId).input('note', sql.NVarChar(1000), def.note)
@@ -224,7 +255,7 @@ router.post('/plans', moduleUser, async (req, res) => {
     const pool = await poolPromise;
     const a = await loadActor(pool, req);
     const prep = await prepare(pool, req, a);
-    const skippedText = prep.flow.skipped.length ? `Tự bỏ qua cấp: ${prep.flow.skipped.map((s) => s.name).join(', ')} (người lập là người duyệt)` : null;
+    const skippedText = prep.flow.self.length ? `Người lập tự ký cấp: ${prep.flow.self.map((s) => s.name).join(', ')}` : null;
     const r = await prep.request.input('evBody', sql.NVarChar(1000), skippedText).query(`
       SET XACT_ABORT ON;
       ${CHECK_SQL}
@@ -270,7 +301,8 @@ router.put('/plans/:id', moduleUser, async (req, res) => {
           lineCount = @lineCount, plannedPeople = @people, plannedHours = @hours,
           updatedAt = SYSDATETIME(), lastActivityAt = SYSDATETIME(), editCount = editCount + 1
         WHERE planId = @pid AND isDeleted = 0 AND status = @expected
-          AND (@expected <> N'pending' OR NOT EXISTS (SELECT 1 FROM dbo.hr_OtApprovals WHERE planId = @pid AND status IN (N'approved', N'rejected', N'returned')));
+          AND (@expected <> N'pending' OR NOT EXISTS (SELECT 1 FROM dbo.hr_OtApprovals ax WHERE ax.planId = @pid
+            AND ax.status IN (N'approved', N'rejected', N'returned') AND ax.userId <> dbo.hr_OtPlans.createdBy));
         IF @@ROWCOUNT = 0 THROW 50310, N'Phiếu vừa có người duyệt hoặc thay đổi — tải lại trang', 1;
         DELETE FROM dbo.hr_OtLines WHERE planId = @pid;   -- xoá dây chuyền hr_OtWorkers
         DELETE FROM dbo.hr_OtApprovals WHERE planId = @pid;
@@ -296,10 +328,11 @@ const SQL_BY_ACTION = {
       AND EXISTS (SELECT 1 FROM dbo.hr_OtPlans WHERE planId = @pid AND isDeleted = 0 AND status = N'pending' AND currentStep = @step);
     IF @@ROWCOUNT = 0 ${CHANGED}
     UPDATE dbo.hr_OtApprovals SET status = N'skipped' WHERE planId = @pid AND stepNo = @step AND status = N'pending';
-    SET @next = (SELECT MIN(stepNo) FROM dbo.hr_OtApprovals WHERE planId = @pid AND stepNo > @step);
+    -- cấp tiếp theo còn chờ (cấp người lập đã tự ký thì bỏ qua)
+    SET @next = (SELECT MIN(stepNo) FROM dbo.hr_OtApprovals WHERE planId = @pid AND stepNo > @step AND status = N'waiting');
     IF @next IS NOT NULL
     BEGIN
-      UPDATE dbo.hr_OtApprovals SET status = N'pending' WHERE planId = @pid AND stepNo = @next;
+      UPDATE dbo.hr_OtApprovals SET status = N'pending' WHERE planId = @pid AND stepNo = @next AND status = N'waiting';
       UPDATE dbo.hr_OtPlans SET currentStep = @next, lastActivityAt = SYSDATETIME() WHERE planId = @pid;
     END
     ELSE
@@ -401,7 +434,7 @@ async function act(req, res, action) {
       case 'approve':
         if (out.nextStep) {
           const r2 = await pool.request().input('id', sql.Int, p.planId).input('s', sql.TinyInt, out.nextStep)
-            .query('SELECT userId FROM dbo.hr_OtApprovals WHERE planId = @id AND stepNo = @s');
+            .query(`SELECT userId FROM dbo.hr_OtApprovals WHERE planId = @id AND stepNo = @s AND status = N'pending'`);
           await send(r2.recordset.map((y) => y.userId), `${actor} đã duyệt — phiếu tăng ca cần bạn duyệt (${P.stepName(out.nextStep)})`);
         } else {
           await send([p.createdBy], `${actor} đã duyệt xong phiếu tăng ca`);
@@ -412,7 +445,7 @@ async function act(req, res, action) {
         await send([p.createdBy, p.reportedBy], `${actor} ${P.ACTION_TEXT[action]}`);
         break;
       case 'report':
-        await send(P.confirmerIds(x.approvals), `${actor} ${P.ACTION_TEXT.report}`);
+        await send(P.confirmerIds(x.approvals, p.createdBy), `${actor} ${P.ACTION_TEXT.report}`);
         break;
       case 'cancel':
         await send(involved, `${actor} ${P.ACTION_TEXT.cancel}`);

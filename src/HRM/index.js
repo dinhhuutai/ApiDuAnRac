@@ -6,7 +6,8 @@
 //   /api/hr/notifications[/read]         thông báo trong ứng dụng (+ Web Push gửi từ common.notify)
 //   /api/hr/plans*                       → plans.js (danh sách, chi tiết, lập, sửa / gửi lại, duyệt, báo thực hiện, xác nhận…)
 //   /api/hr/report · /me/overtime        → report.js (tổng hợp cho quản lý · tăng ca của tôi)
-//   /api/hr/admin/approvers*             → admin.js (admin module 20: người duyệt từng cấp)
+//   /api/hr/approver-options             → plans.js (người lập chọn người duyệt từng cấp)
+//   /api/hr/admin/*                      → admin.js (CHỈ admin module 20: người duyệt từng cấp, trang tổng quan)
 const express = require('express');
 const { requireAuth } = require('../middleware/auth');
 const { sql, poolPromise } = require('../db');
@@ -19,17 +20,16 @@ const { moduleUser, dt, num, handleError, ok, loadActor } = C;
 
 router.use(requireAuth);
 
-const CONFIRMER = `ac.stepNo = (SELECT MIN(b.stepNo) FROM dbo.hr_OtApprovals b WHERE b.planId = p.planId)`;
+const { CONFIRMER_SQL, LEADER_SQL } = C;
 async function pulse(pool, a) {
   const r = await pool.request().input('uid', sql.Int, a.userId).input('admin', sql.Bit, a.isAdmin).input('today', sql.VarChar(10), P.today())
     .query(`
       SELECT
         (SELECT COUNT(*) FROM dbo.hr_OtPlans p WHERE p.isDeleted = 0 AND p.status = N'pending' AND EXISTS (
           SELECT 1 FROM dbo.hr_OtApprovals ap WHERE ap.planId = p.planId AND ap.userId = @uid AND ap.status = N'pending' AND ap.stepNo = p.currentStep)) AS toApprove,
-        (SELECT COUNT(*) FROM dbo.hr_OtPlans p WHERE p.isDeleted = 0 AND p.status = N'reported' AND (@admin = 1 OR EXISTS (
-          SELECT 1 FROM dbo.hr_OtApprovals ac WHERE ac.planId = p.planId AND ac.userId = @uid AND ${CONFIRMER}))) AS toConfirm,
+        (SELECT COUNT(*) FROM dbo.hr_OtPlans p WHERE p.isDeleted = 0 AND p.status = N'reported' AND (@admin = 1 OR ${CONFIRMER_SQL})) AS toConfirm,
         (SELECT COUNT(*) FROM dbo.hr_OtPlans p WHERE p.isDeleted = 0 AND p.status = N'approved' AND p.workDate <= CONVERT(date, @today, 23)
-          AND (p.createdBy = @uid OR EXISTS (SELECT 1 FROM dbo.hr_OtApprovals ac WHERE ac.planId = p.planId AND ac.userId = @uid AND ${CONFIRMER}))) AS toReport,
+          AND (p.createdBy = @uid OR ${LEADER_SQL} OR ${CONFIRMER_SQL})) AS toReport,
         (SELECT COUNT(*) FROM dbo.hr_OtPlans p WHERE p.isDeleted = 0 AND p.status = N'returned' AND p.createdBy = @uid) AS returned,
         (SELECT COUNT(*) FROM dbo.hr_Notifications WHERE userId = @uid AND isRead = 0) AS unread,
         (SELECT ISNULL(MAX(notificationId), 0) FROM dbo.hr_Notifications WHERE userId = @uid) AS lastNotificationId`);

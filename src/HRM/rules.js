@@ -2,9 +2,11 @@
 // Không truy cập DB — kiểm thử ở tools/hr-unit.js. Frontend có bản mô tả nhãn + cách tính giờ ở pagesHrm/shared/meta.js.
 //
 // Theo mẫu giấy "BẢNG KẾ HOẠCH TĂNG CA" (IQ-THLA-TH-019.B2):
-//   Tổ trưởng lập phiếu (1 ngày · 1 phòng / tổ; mỗi dòng = 1 mã hàng) — nhân viên tăng ca: chọn đích danh HOẶC chỉ ghi số người
-//   pending ──duyệt cấp 1 Trưởng bộ phận → cấp 2 TP Sản xuất → cấp 3 Lãnh đạo──► approved
-//     (cấp nào người lập cũng là người duyệt → bỏ qua; mỗi cấp nhiều người: 1 người duyệt là đủ)
+//   Lập phiếu (1 ngày · 1 phòng / tổ; mỗi dòng = 1 mã hàng) — nhân viên tăng ca: chọn đích danh HOẶC chỉ ghi số người
+//   Duyệt 4 cấp như 4 ô ký của mẫu giấy (sql/23): 1 Tổ trưởng → 2 Trưởng bộ phận → 3 TP Sản xuất → 4 Lãnh đạo.
+//     Admin cài DANH SÁCH người từng cấp (theo phòng hoặc "mọi phòng"); người lập CHỌN 1 người mỗi cấp trong danh sách.
+//     Người lập tự chọn chính mình ở 1 cấp (vd tổ trưởng tự lập) → cấp đó coi như đã ký luôn.
+//   pending ──duyệt lần lượt từng cấp──► approved
 //   pending ──reject──► rejected (hết) · ──return──► returned ──sửa & gửi lại──► pending (duyệt lại từ đầu)
 //   approved ──report (từ ngày tăng ca: giờ thật, SL thực hiện, ai có mặt)──► reported ──confirm (quản lý)──► confirmed
 //   reported/confirmed ──unconfirm (quản lý: "báo lại")──► approved
@@ -21,10 +23,14 @@ const COUNTED = ['approved', 'reported', 'confirmed'];
 /** Đã báo thực hiện → tổng hợp lấy số thực tế */
 const ACTUAL = ['reported', 'confirmed'];
 const STEPS = [
-  { stepNo: 1, name: 'Trưởng bộ phận' },
-  { stepNo: 2, name: 'TP Sản xuất' },
-  { stepNo: 3, name: 'Lãnh đạo' },
+  { stepNo: 1, name: 'Tổ trưởng' },
+  { stepNo: 2, name: 'Trưởng bộ phận' },
+  { stepNo: 3, name: 'TP Sản xuất' },
+  { stepNo: 4, name: 'Lãnh đạo' },
 ];
+const STEP_NOS = STEPS.map((s) => s.stepNo);
+/** Cấp từ đó trở lên là "quản lý": xem phiếu của phòng / tổng hợp, xác nhận kết quả. Tổ trưởng (cấp 1) chỉ xem phiếu mình duyệt. */
+const MANAGER_STEP = 2;
 const stepName = (n) => STEPS.find((s) => s.stepNo === Number(n))?.name || `Cấp ${n}`;
 
 const LIMITS = { lines: 50, workersPerLine: 200, maxHours: 16, pastDays: 7, futureDays: 60 };
@@ -178,31 +184,66 @@ function planTotals(lines) {
 /* ============================ QUY TRÌNH DUYỆT ============================ */
 
 /**
- * Người duyệt từng cấp cho 1 phòng: cấp nào có người riêng của phòng thì dùng, không thì dùng người "mọi phòng".
- * Cấp mà người lập là 1 trong người duyệt → bỏ qua cấp đó. Cấp không có ai → lỗi (admin phải cài).
- * @param rows [{ stepNo, departmentId (null = mọi phòng), userId }]
- * @returns { steps: [{ stepNo, name, userIds }], skipped: [{ stepNo, name }] }
+ * Danh sách người chọn được ở từng cấp cho 1 phòng = người cài riêng cho phòng đó (lên trước) + người cài cho "mọi phòng".
+ * @param rows [{ stepNo, departmentId (null = mọi phòng), userId }] — chỉ người còn làm việc
+ * @returns { [stepNo]: [userId, …] }
  */
-function resolveFlow(rows, departmentId, creatorId) {
-  const steps = [];
-  const skipped = [];
+function candidates(rows, departmentId) {
+  const out = {};
   for (const s of STEPS) {
     const mine = rows.filter((r) => Number(r.stepNo) === s.stepNo && r.departmentId != null && Number(r.departmentId) === Number(departmentId));
     const all = rows.filter((r) => Number(r.stepNo) === s.stepNo && r.departmentId == null);
-    const userIds = ids((mine.length ? mine : all).map((r) => r.userId));
-    if (!userIds.length) {
-      throw new ValidationError(`Chưa cài người duyệt cấp "${s.name}" cho phòng này — báo admin module Nhân sự (Cài đặt → Người duyệt)`);
-    }
-    if (userIds.includes(Number(creatorId))) skipped.push({ stepNo: s.stepNo, name: s.name });
-    else steps.push({ stepNo: s.stepNo, name: s.name, userIds });
+    out[s.stepNo] = ids([...mine, ...all].map((r) => r.userId));
   }
-  return { steps, skipped };
+  return out;
 }
 
-/** Dòng hr_OtApprovals cần tạo: cấp đầu 'pending', cấp sau 'waiting' */
+/** body.approvers: [{ stepNo, userId }] hoặc { [stepNo]: userId } → { [stepNo]: userId } */
+function normalizePicks(v) {
+  const out = {};
+  const list = Array.isArray(v) ? v : v && typeof v === 'object' ? Object.entries(v).map(([stepNo, userId]) => ({ stepNo, userId })) : [];
+  for (const x of list) {
+    const n = Number(x?.stepNo);
+    const u = idOrNull(x?.userId);
+    if (STEP_NOS.includes(n) && u) out[n] = u;
+  }
+  return out;
+}
+
+/**
+ * Quy trình duyệt của phiếu theo người lập đã chọn: mỗi cấp đúng 1 người, phải nằm trong danh sách của cấp đó.
+ * Người lập chọn chính mình → cấp đó tự ký (self). Cấp chưa cài ai → lỗi (admin phải cài).
+ * @param rows   hr_OtApprovers còn hiệu lực
+ * @param picks  body.approvers
+ * @returns { steps: [{ stepNo, name, userIds: [id] }] (cần duyệt), self: [{ stepNo, name, userId }] (người lập tự ký) }
+ */
+function resolveFlow(rows, departmentId, creatorId, picks) {
+  const cand = candidates(rows, departmentId);
+  const chosen = normalizePicks(picks);
+  const steps = [];
+  const self = [];
+  for (const s of STEPS) {
+    if (!cand[s.stepNo].length) {
+      throw new ValidationError(`Chưa cài người duyệt cấp "${s.name}" cho phòng này — báo admin module Nhân sự (Trang quản trị → Người duyệt)`);
+    }
+    const u = chosen[s.stepNo];
+    if (!u) throw new ValidationError(`Chọn người duyệt cấp "${s.name}"`);
+    if (!cand[s.stepNo].includes(u)) {
+      throw new ValidationError(`Người được chọn ở cấp "${s.name}" không có trong danh sách người duyệt của phòng này — tải lại trang rồi chọn lại`);
+    }
+    if (u === Number(creatorId)) self.push({ stepNo: s.stepNo, name: s.name, userId: u });
+    else steps.push({ stepNo: s.stepNo, name: s.name, userIds: [u] });
+  }
+  return { steps, self };
+}
+
+/** Dòng hr_OtApprovals cần tạo: cấp người lập tự ký = 'approved'; cấp cần duyệt đầu tiên 'pending', sau đó 'waiting' */
 function approvalRows(flow) {
   const first = flow.steps[0]?.stepNo;
-  return flow.steps.flatMap((s) => s.userIds.map((userId) => ({ stepNo: s.stepNo, userId, status: s.stepNo === first ? 'pending' : 'waiting' })));
+  return [
+    ...(flow.self || []).map((x) => ({ stepNo: x.stepNo, userId: x.userId, status: 'approved', self: true })),
+    ...flow.steps.flatMap((s) => s.userIds.map((userId) => ({ stepNo: s.stepNo, userId, status: s.stepNo === first ? 'pending' : 'waiting', self: false }))),
+  ].sort((a, b) => a.stepNo - b.stepNo);
 }
 
 /* ============================ VAI TRÒ + THAO TÁC ============================ */
@@ -212,7 +253,9 @@ function approvalRows(flow) {
  * Quản lý (xem tổng hợp, xem mọi phiếu trong phạm vi) = admin module 20 hoặc người duyệt; phạm vi "mọi phòng" = admin / người duyệt mọi phòng.
  */
 function actorOf({ userId, isAdmin, scopes = [] }) {
-  const all = !!isAdmin || scopes.some((s) => s.departmentId == null);
+  const mgr = scopes.filter((s) => Number(s.stepNo) >= MANAGER_STEP); // tổ trưởng không có phạm vi phòng
+  const all = !!isAdmin || mgr.some((s) => s.departmentId == null);
+  scopes = mgr;
   return {
     userId: Number(userId),
     isAdmin: !!isAdmin,
@@ -222,12 +265,20 @@ function actorOf({ userId, isAdmin, scopes = [] }) {
   };
 }
 
-/** Người xác nhận kết quả = người duyệt cấp thấp nhất của phiếu (thường là Trưởng bộ phận); phiếu không có cấp nào → chỉ admin */
-function confirmerIds(approvals) {
-  if (!approvals?.length) return [];
-  const min = Math.min(...approvals.map((a) => Number(a.stepNo)));
-  return ids(approvals.filter((a) => Number(a.stepNo) === min).map((a) => a.userId));
+/**
+ * Người xác nhận kết quả = người duyệt cấp quản lý thấp nhất (thường là Trưởng bộ phận) mà KHÔNG phải người lập
+ * (không ai tự xác nhận báo cáo của mình); phiếu không có ai → chỉ admin. Cùng luật với SQL CONFIRMER_SQL (plans.js, index.js).
+ */
+function confirmerIds(approvals, createdBy) {
+  const others = (approvals || []).filter((a) => Number(a.userId) !== Number(createdBy));
+  if (!others.length) return [];
+  const mgr = others.filter((a) => Number(a.stepNo) >= MANAGER_STEP);
+  const pool = mgr.length ? mgr : others;
+  const min = Math.min(...pool.map((a) => Number(a.stepNo)));
+  return ids(pool.filter((a) => Number(a.stepNo) === min).map((a) => a.userId));
 }
+/** Tổ trưởng của phiếu (cấp 1) — báo thực hiện được như người lập */
+const leaderIds = (approvals) => ids((approvals || []).filter((a) => Number(a.stepNo) === 1).map((a) => a.userId));
 
 /**
  * @param p          phiếu { status, createdBy, departmentId, currentStep, workDate }
@@ -245,15 +296,17 @@ const ACTIONS = ['approve', 'reject', 'return', 'cancel', 'report', 'confirm', '
 function allowedActions(p, a, approvals = [], { todayYmd = today() } = {}) {
   const out = [];
   const creator = Number(p.createdBy) === a.userId;
-  const confirmer = a.isAdmin || confirmerIds(approvals).includes(a.userId);
+  const confirmer = a.isAdmin || confirmerIds(approvals, p.createdBy).includes(a.userId);
+  const leader = leaderIds(approvals).includes(a.userId);
   const myTurn = p.status === 'pending'
     && approvals.some((x) => Number(x.userId) === a.userId && x.status === 'pending' && Number(x.stepNo) === Number(p.currentStep));
   if (myTurn) out.push('approve', 'reject', 'return');
-  const untouched = !approvals.some((x) => ['approved', 'rejected', 'returned'].includes(x.status));
+  // chưa ai duyệt (cấp người lập tự ký không tính)
+  const untouched = !approvals.some((x) => ['approved', 'rejected', 'returned'].includes(x.status) && Number(x.userId) !== Number(p.createdBy));
   if ((creator || a.isAdmin) && (p.status === 'returned' || (p.status === 'pending' && untouched))) out.push('edit');
   if ((creator || a.isAdmin) && ['pending', 'returned', 'approved'].includes(p.status)) out.push('cancel');
   const started = String(p.workDate || '') <= todayYmd;
-  if (['approved', 'reported'].includes(p.status) && started && (creator || confirmer)) out.push('report');
+  if (['approved', 'reported'].includes(p.status) && started && (creator || leader || confirmer)) out.push('report');
   if (p.status === 'reported' && confirmer) out.push('confirm');
   if (['reported', 'confirmed'].includes(p.status) && confirmer) out.push('unconfirm');
   out.push('comment');
@@ -424,8 +477,8 @@ const ACTION_TEXT = {
 const code = (id) => `TC-${String(id).padStart(4, '0')}`;
 
 module.exports = {
-  ValidationError, STATUSES, COUNTED, ACTUAL, STEPS, LIMITS, ACTIONS, ACTION_TEXT,
+  ValidationError, STATUSES, COUNTED, ACTUAL, STEPS, STEP_NOS, MANAGER_STEP, LIMITS, ACTIONS, ACTION_TEXT,
   stepName, str, now, today, ids, idOrNull, round2, qty, hm, hoursBetween, ymd, addDays,
-  normalizePlan, planTotals, personKey, resolveFlow, approvalRows, actorOf, confirmerIds, canView, allowedActions, needNote,
+  normalizePlan, planTotals, personKey, candidates, normalizePicks, resolveFlow, approvalRows, actorOf, confirmerIds, leaderIds, canView, allowedActions, needNote,
   normalizeReport, summarize, code,
 };
